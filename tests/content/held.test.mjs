@@ -6,7 +6,6 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { buildSourcePack, canonicalJson, verifySourcePack } from '../../scripts/automation/blog-source-pack.mjs';
 import { GATE_MODEL } from '../../scripts/automation/constants.mjs';
@@ -38,7 +37,7 @@ async function fixture(t) {
         from content.submission_items i join content.submissions s on s.id=i.submission_id join content.entries e using(dataset,key)
         where s.held_binding is not null order by i.submission_id`)).rows;
       fs.writeFileSync(path.join(root, 'transitions.json'), JSON.stringify({ name: t.name, target: 'test', week: WEEK,
-        head: execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), submissions, attempts, revisions }, null, 2));
+        head: process.env.GITHUB_SHA ?? null, submissions, attempts, revisions }, null, 2));
     } finally { await site.close(); await h.close(); }
   });
   const saved = { ...process.env };
@@ -241,7 +240,7 @@ test('missed Wednesday closes; Sunday/next Monday expiry and rollback do not con
   assert.equal((await x.cli(['cadence', 'preflight'])).result.ready, true);
   const biz = (await store.readLive(x.db)).datasets.businesses.records[0];
   // Execute the actual #277 pre-held store against the retained forward schema.
-  const oldSource = execFileSync('git', ['show', '9a7034394420af99041dffc7c380d35e8d39f15e:scripts/content/store.mjs'], { encoding: 'utf8' })
+  const oldSource = fs.readFileSync(new URL('./fixtures/pre-held-store.mjs.txt', import.meta.url), 'utf8')
     .replaceAll(/'\.\/(canonical|validate|db|validation-error)\.mjs'/g, (_, file) => `'${pathToFileURL(path.join(ROOT, 'scripts/content', `${file}.mjs`)).href}'`);
   const oldStore = await import(`data:text/javascript;base64,${Buffer.from(oldSource).toString('base64')}`);
   const ordinary = await oldStore.createSubmission(x.db, { kind: 'manual', target: 'test', actor: 'rollback-proof', idempotencyKey: 'compatible-rollback-ordinary',

@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { execFileSync } from 'node:child_process';
 import { JOBS, main } from '../../ops/exedev-runner/runner.mjs';
 const { publicationDate } = createRequire(import.meta.url)('../../scripts/weekly-blog-agent.js');
-const ROOT = process.cwd();
 const MON = new Date('2026-11-30T14:00:00.000Z');
 const WED = '2026-12-02T11:00:00.000Z';
 const SUN = '2026-12-06T11:00:00.000Z';
@@ -34,14 +34,15 @@ test('installer renders the same unit actions it executes; preparation is Mon/Tu
   assert.doesNotMatch(output,/systemctl enable/);
   assert.equal(JOBS['weekly-blog-prepare'].calendar,'Mon,Tue *-*-* 14:00:00 UTC');
   assert.match(fs.readFileSync('ops/exedev-runner/lv-runner-weekly-blog-prepare.timer','utf8'),/Unit=lv-runner@weekly-blog-prepare:production:scheduled.service/);
-  for(const file of ['lv-runner-weekly-blog.timer','lv-runner-news.timer','lv-runner-seo-improvements.timer','lv-runner@.service']) {
-    assert.equal(fs.readFileSync(`ops/exedev-runner/${file}`,'utf8'),execFileSync('git',['show',`5d0e627:ops/exedev-runner/${file}`],{encoding:'utf8'}));
+  const baseline = JSON.parse(fs.readFileSync(new URL('./fixtures/held-unit-baseline.json', import.meta.url), 'utf8'));
+  for(const [file, contents] of Object.entries(baseline.files)) {
+    assert.equal(fs.readFileSync(`ops/exedev-runner/${file}`,'utf8'),contents);
   }
 });
 
 const env = { CONTENT_TARGET:'staging',CONTENT_DB_NAME:'lv_staging',CONTENT_DATABASE_URL:'postgres://localhost/lv_staging',CONTENT_DATABASE_URL_UNPOOLED:'postgres://localhost/lv_staging',
   CONTENT_SITE_URL:'https://staging.example.test',CONTENT_SITE_BYPASS:'fixture',CONTENT_DEPLOY_HOOK_URL:'https://hook.example.test',SLACK_WEBHOOK_URL:'https://slack.example.test' };
-function dirs() { const root=fs.mkdtempSync(path.join(ROOT,'.pi/scratch/held/main-')); return {stateRoot:root,logRoot:root,env,held:()=>false,checkout:()=> 'fixture', now:()=>MON}; }
+function dirs() { const root=fs.mkdtempSync(path.join(os.tmpdir(),'lv-held-main-')); return {stateRoot:root,logRoot:root,env,held:()=>false,checkout:()=> 'fixture', now:()=>MON}; }
 
 test('prepare job remains disabled without its separate activation flag', async () => {
   const prior=process.env.LV_HELD_PREPARE_ENABLED; delete process.env.LV_HELD_PREPARE_ENABLED;

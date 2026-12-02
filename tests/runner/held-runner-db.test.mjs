@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { once } from 'node:events';
@@ -21,8 +22,7 @@ async function stack(t) {
   const handle = await seededDb();
   const worker = new Worker(new URL('./site-worker.mjs', import.meta.url), { workerData: { url: handle.url, name: handle.name } });
   const [ready] = await once(worker, 'message');
-  const base = path.join(ROOT, '.pi/scratch/held');
-  const repo = fs.mkdtempSync(path.join(base, 'runner-'));
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'lv-held-runner-'));
   fs.mkdirSync(path.join(repo, 'public/images/blog'), { recursive: true });
   fs.symlinkSync(path.join(ROOT, 'scripts'), path.join(repo, 'scripts'));
   fs.symlinkSync(path.join(ROOT, 'public/images/og'), path.join(repo, 'public/images/og'));
