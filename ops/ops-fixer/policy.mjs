@@ -64,6 +64,8 @@ export const ALLOWLIST = Object.freeze({
 // files the GitHub issue (unchanged behaviour). Unknown codes land here too.
 export const ESCALATE = Object.freeze(new Set([
   'operational-error', 'cli-operation', 'cli-target', 'cli-permission', 'invalid-json', 'safety stop', 'state-error',
+  // Withdrawn models need a configuration change, not another scheduled run.
+  'gate-model-unavailable',
 ]));
 
 // Never more than this many actions in 24 hours, whatever the per-code budgets say.

@@ -64,6 +64,12 @@ const ENTRIES = {
     cause: 'Our automatic quality review stopped the draft before it went live.',
     impact: SLOT_OPEN, action: NEXT_TOPIC,
   },
+  'gate-model-unavailable': {
+    title: 'Quality review models are unavailable',
+    cause: 'All configured quality review models are unavailable, so the draft could not be approved.',
+    impact: SLOT_OPEN,
+    action: 'Update the configured quality review models to available replacements before retrying publication.', needsYou: true,
+  },
   'cadence content deficit': {
     title: 'Behind the 2-posts-a-week plan',
     cause: 'When this run checked, the week had fewer published posts than planned. This is a progress check, not a breakdown.',

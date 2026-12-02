@@ -21,6 +21,44 @@ function verdict(model, overall = 9) {
   return { overall, findings: [], model, commit_sha: CONTENT_SHA };
 }
 
+const WITHDRAWAL_MESSAGES = [
+  `${GATE_MODEL} is no longer available on OpenRouter: no provider serves this model anymore`,
+  `${GATE_MODEL} is no longer available on OpenRouter`,
+  `no provider serves this model anymore`,
+  // SDK 0.3.222 rewrites a loopback HTTP 404 to this thrown error, after
+  // yielding a success/is_error result with no errors array (Opus R1).
+  `Claude Code returned an error result: There's an issue with the selected model (${GATE_MODEL}). It may not exist or you may not have access to it. Run --model to pick a different model.`,
+];
+
+for (const [index, message] of WITHDRAWAL_MESSAGES.entries()) {
+  for (const channel of ['transport', 'sdkErrors']) {
+    test(`withdrawal ${index}: ${channel} falls back when catalog transport fails`, async (t) => {
+      globalThis.__lvFakeOpenRouterModels = null;
+      t.after(() => { globalThis.__lvFakeOpenRouterModels = undefined; });
+      queueAgent(channel === 'transport' ? new Error(message)
+        : { type: 'result', subtype: 'error_during_execution', errors: [message] }, verdict(GATE_MODEL));
+      const raw = await reviewRows({ kind: 'news', lenses: ['Score the sample.'], document: DOCUMENT, contentSha: CONTENT_SHA });
+      assert.deepEqual(fakeAgent.calls.map((call) => call.options.model), [GATE_MODEL, GATE_MODEL_FALLBACKS[0]]);
+      assert.equal(raw.model, GATE_MODEL_FALLBACKS[0]);
+      assert.equal(raw.judgedByFallback, true);
+      assert.equal(evaluateVerdict(raw, CONTENT_SHA).ok, true);
+    });
+  }
+  test(`withdrawal ${index}: assistant prose alone never triggers fallback`, async () => {
+    queueAgent({ type: 'result', subtype: 'success', is_error: true, result: message }, verdict(GATE_MODEL_FALLBACKS[0]));
+    await assert.rejects(reviewRows({ kind: 'news', lenses: ['Score the sample.'], document: DOCUMENT, contentSha: CONTENT_SHA }), /agent failed closed/);
+    assert.equal(fakeAgent.calls.length, 1);
+  });
+}
+
+test('judging provenance is trusted metadata, never the assistant self-report', async () => {
+  queueAgent({ ...verdict(GATE_MODEL), judgedByFallback: true });
+  const raw = await reviewRows({ kind: 'news', lenses: ['Score the sample.'], document: DOCUMENT, contentSha: CONTENT_SHA });
+  assert.equal(raw.judgedByFallback, false);
+  assert.equal(evaluateVerdict(raw, CONTENT_SHA).ok, true);
+  assert.equal(evaluateVerdict({ ...raw, judgedByFallback: 'true' }, CONTENT_SHA).ok, false);
+});
+
 test('fallback contract: model-unavailable from the primary falls through to the fallback model', async () => {
   queueAgent(new Error(`API Error: 400 ${GATE_MODEL} is not a valid model ID`), verdict(GATE_MODEL_FALLBACKS[0]));
   const raw = await reviewRows({ kind: 'news', lenses: ['Score the sample.'], document: DOCUMENT, contentSha: CONTENT_SHA });
@@ -31,6 +69,7 @@ test('fallback contract: model-unavailable from the primary falls through to the
   // verdict's model field records who actually judged.
   assert.ok(fakeAgent.calls[1].prompt.includes(`Set model exactly ${GATE_MODEL_FALLBACKS[0]};`));
   assert.equal(raw.model, GATE_MODEL_FALLBACKS[0]);
+  assert.equal(raw.judgedByFallback, true);
   assert.equal(evaluateVerdict(raw, CONTENT_SHA).ok, true);
 });
 
@@ -69,6 +108,7 @@ test('preflight: a withdrawn primary warns and starts the order at the fallback'
   assert.equal(fakeAgent.calls.length, 1);
   assert.equal(fakeAgent.calls[0].options.model, GATE_MODEL_FALLBACKS[0]);
   assert.equal(raw.model, GATE_MODEL_FALLBACKS[0]);
+  assert.equal(raw.judgedByFallback, true);
 });
 
 test('preflight: no configured model listed fails before any paid call', async (t) => {

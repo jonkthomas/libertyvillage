@@ -288,6 +288,7 @@ export function gateDiagnostic(result) {
     return { ...(typeof receipt.decision === 'string' && /^[a-z-]{1,40}$/.test(receipt.decision) ? { decision: receipt.decision } : {}),
       ...(typeof receipt.model === 'string' && /^[\w.-]{1,40}\/[\w.-]{1,60}$/.test(receipt.model) ? { model: receipt.model } : {}),
       ...(receipt?.judgedByFallback === true ? { judgedByFallback: true } : {}),
+      ...(receipt?.fallbackJudgeNotice === true && receipt?.judgedByFallback === true ? { fallbackJudgeNotice: true } : {}),
       ...(message ? { message } : {}) };
   } catch { return {}; }
 }
@@ -742,7 +743,7 @@ function gate(id, target, actor, log, notifications = null) {
   const diagnostic = gateDiagnostic(result);
   logLine(log, 'gate', { id, exit: result.code, ...diagnostic });
   // D4: a fallback-approved publish is surfaced as a notification, never a block.
-  if (diagnostic.judgedByFallback && notifications) notifications.fallbackJudge ??= diagnostic.model;
+  if (diagnostic.fallbackJudgeNotice && notifications) notifications.fallbackJudge ??= diagnostic.model;
   if (result.code === 2) throw new Error('gate blocked or rejected');
   if (result.code === 3) {
     const resume = cli(['deploy', '--target', target], repo, [3]);
@@ -811,7 +812,7 @@ function gateState(deps, target, id, actor) {
   const diagnostic = gateDiagnostic(result);
   deps.log('gate', { id, exit: result.code, ...result.cliFailure, ...diagnostic });
   // D4: surface a fallback-approved publish; the notification never blocks it.
-  if (diagnostic.judgedByFallback) deps.onFallbackJudge?.(diagnostic.model);
+  if (diagnostic.fallbackJudgeNotice) deps.onFallbackJudge?.(diagnostic.model);
   if (result.code === 1) {
     let receipt;
     if (typeof result.stdout === 'string' && Buffer.byteLength(result.stdout) <= 8192) {

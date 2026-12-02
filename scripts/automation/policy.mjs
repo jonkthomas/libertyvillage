@@ -283,9 +283,12 @@ export function evaluateVerdict(raw, expectedSha) {
   // outcome (N2); the decision below is recomputed from overall + findings by
   // trusted code. It stays *tolerated* rather than rejected because the 31 frozen
   // historical verdicts all carry it and must keep replaying.
-  const keys = Object.keys(raw).filter((key) => key !== 'passed').sort();
+  // runGate adds this provenance after the model call. Historical verdicts
+  // omit it; never reconstruct their fallback status from today's model list.
+  const keys = Object.keys(raw).filter((key) => key !== 'passed' && key !== 'judgedByFallback').sort();
   const expectedKeys = ['commit_sha', 'findings', 'model', 'overall'];
   if (keys.join(',') !== expectedKeys.sort().join(',')) errors.push('verdict has missing or unexpected top-level fields');
+  if (Object.hasOwn(raw, 'judgedByFallback') && typeof raw.judgedByFallback !== 'boolean') errors.push('judgedByFallback must be a boolean');
   if (typeof raw.overall !== 'number' || !Number.isFinite(raw.overall) || raw.overall < 0 || raw.overall > 10) errors.push('overall must be a number from 0 to 10');
   if (!GATE_MODELS.includes(raw.model)) errors.push(`model must be one of ${GATE_MODELS.join(', ')}`);
   if (!isExactSha(raw.commit_sha) || raw.commit_sha !== expectedSha) errors.push('commit_sha must match the reviewed exact SHA');
