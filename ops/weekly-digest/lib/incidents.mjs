@@ -96,6 +96,7 @@ export async function deliverIncident({ incident, stateFile, webhook, hermes, no
     if (prior && ['sending', 'unknown'].includes(prior.status)) return { status: 'unknown', key };
     const record = { target: incident.target, job: incident.job, slot: incident.slot, stage: incident.stage, code: SAFE_CODES.has(incident.code) ? incident.code : 'technical-failure', at: now, status: 'unsent' };
     const persist = (status, route, messageId) => {
+      const state = readState(stateFile);
       state.incidents[key] = { ...record, status, ...(route ? { route } : {}), ...(typeof messageId === 'string' && /^[A-Za-z0-9_.:-]{1,160}$/.test(messageId) ? { messageId } : {}) };
       writeState(stateFile, state);
       return { status, key, ...(state.incidents[key].messageId ? { messageId: state.incidents[key].messageId } : {}) };

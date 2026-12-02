@@ -66,6 +66,29 @@ test('fresh live owner blocks concurrent delivery; expired live pid and dead pid
   assert.equal((await deliverIncident({incident:{...incident,slot:'next'},stateFile,webhook:r.webhook})).status,'sent');
   assert.equal(r.messages.length,2);
 });
+test('a resumed expired owner preserves other incidents sent or marked unknown by its reclaimer',async(t)=>{
+  const root=fixture(),stateFile=path.join(root,'incidents.json'),lock=`${stateFile}.lock`;
+  const r=await receiver(t),first={...incident,slot:'sleeping-owner'},second={...incident,slot:'reclaimer'},uncertain={...incident,slot:'uncertain'};
+  let resume,entered;
+  const paused=new Promise(resolve=>{resume=resolve;});
+  const started=new Promise(resolve=>{entered=resolve;});
+  const sleeping=deliverIncident({incident:first,stateFile,webhook:r.webhook,send:async(...args)=>{
+    entered();await paused;return fetch(...args);
+  }});
+  try {
+    await started;
+    const stale=new Date(Date.now()-MAX_DELIVERY_LOCK_MS-1000);fs.utimesSync(lock,stale,stale);
+    assert.equal((await deliverIncident({incident:second,stateFile,webhook:r.webhook})).status,'sent');
+    assert.equal((await deliverIncident({incident:uncertain,stateFile,webhook:r.webhook,send:async()=>({ok:false,status:503})})).status,'unknown');
+  } finally {resume();await sleeping;}
+  const journal=readState(stateFile);
+  assert.equal(journal.incidents[incidentKey(first)]?.status,'sent');
+  assert.equal(journal.incidents[incidentKey(second)]?.status,'sent');
+  assert.equal(journal.incidents[incidentKey(uncertain)]?.status,'unknown');
+  assert.equal((await deliverIncident({incident:second,stateFile,webhook:r.webhook})).status,'already-sent');
+  assert.equal((await deliverIncident({incident:uncertain,stateFile,webhook:r.webhook})).status,'unknown');
+  assert.equal(r.messages.length,2);
+});
 test('real VM read script keeps job coverage when the fixer receipt is missing',async()=>{
   const snapshot=await fetchVmHealthSnapshot(async command=>{
     const script=command.match(/^python3 - <<'PY'\n([\s\S]*)\nPY$/)?.[1];assert.ok(script);
