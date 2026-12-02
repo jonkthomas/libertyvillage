@@ -32,8 +32,6 @@ const source = { id: 'fixture-events', label: 'Official events', url: 'https://o
 const events = [
   ['Autumn Market', '70 East Liberty St'], ['Community Fair', '75 Fraser Ave'], ['Open House', '171 East Liberty St'],
 ];
-const body = (n = 3) => `<main>${events.slice(0, n).map(([name, address]) =>
-  `<h2>${name}</h2><p>Date: October 3, 2026</p><p>Location: ${address}, Toronto</p>`).join('')}</main>`;
 const page = (i) => `<main><h2>${events[i][0]}</h2><p>Date: October 3, 2026</p><p>Location: ${events[i][1]}, Toronto</p></main>`;
 
 async function edition(t, { n = 3, fresh, tier = 'official', duplicate = false, posts = [], now = NOW, dryRun = true } = {}) {
