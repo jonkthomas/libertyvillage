@@ -263,6 +263,48 @@ test('operator close accepts stuck preparing, target-bound; generic prepare cann
   assert.equal((await cadence.unresolvedAttempts(x.db, { target: 'test', lane: 'content' })).length, 0);
 });
 
+for (const outcome of ['repair', 'error', 'validation']) {
+  test(`preparing ${outcome} transition retains private revisions and terminal ownership`, async (t) => {
+    const x = await fixture(t);
+    const work = await x.make();
+    x.crash('held:inserted');
+    await assert.rejects(x.cli(work.args), /fault/);
+    work.id = (await x.cli(['lookup', '--idempotency-key', work.key])).result.submissionId;
+    const initial = await store.getSubmission(x.db, work.id);
+    assert.equal(initial.submission.state, 'preparing');
+    if (outcome === 'validation') {
+      const live = await store.readLive(x.db);
+      const source = live.datasets.businesses.records.find((b) => b.slug === work.pack.sources[0].id);
+      await publishDirect(x.db, { kind: 'manual', idempotencyKey: 'prepare-source-change', items: [{ dataset: 'businesses', key: source.slug,
+        expectedLiveRev: live.datasets.businesses.entries[source.slug].rev, payload: { ...source, description: 'Changed source before review.' } }] });
+      const result = await x.cli(['prepare', '--submission', String(work.id)]);
+      assert.equal(result.result.state, 'rejected');
+      assert.equal(result.result.decision, 'validation');
+    } else {
+      const post = initial.rounds[0].items[0].payload;
+      const script = { reviews: [{ overall: 7, findings: [{ severity: 'high', path: `data/posts.json#${work.slug}`, note: 'answer block overstates coverage' }] },
+        { overall: 8.5, findings: [] }],
+        ...(outcome === 'repair' ? { fixes: [{ files: [{ file: 'data/posts.json', records: [{ key: work.slug,
+          record: { ...post, answerBlock: 'Several places are listed in the Liberty Village directory.' } }] }], reason: 'neutral wording' }] } : {}) };
+      const file = path.join(x.root, 'repair.json');
+      fs.writeFileSync(file, JSON.stringify(script));
+      const result = await x.cli(['prepare', '--submission', String(work.id), '--script', file]);
+      assert.equal(result.result.state, outcome === 'repair' ? 'prepared' : 'error');
+      const current = await store.getSubmission(x.db, work.id);
+      assert.equal(current.rounds.length, outcome === 'repair' ? 2 : 1);
+      assert.equal(current.submission.repairs, outcome === 'repair' ? 1 : 0);
+    }
+    assert.equal((await fetch(`${x.site.origin}/blog/${work.slug}`)).status, 404);
+    const unresolved = await cadence.unresolvedAttempts(x.db, { target: 'test', lane: 'content' });
+    assert.equal(unresolved.length, outcome === 'repair' ? 1 : 0);
+    if (outcome === 'repair') {
+      x.now(at(2));
+      assert.equal((await x.release(work)).exitCode, 0);
+      assert.equal((await store.getSubmission(x.db, work.id)).items[0].published_rev, 2);
+    }
+  });
+}
+
 test('two held slots; concurrent release serializes; target met prevents an extra release', async (t) => {
   const x = await fixture(t);
   const one = await x.prepare(await x.make());
