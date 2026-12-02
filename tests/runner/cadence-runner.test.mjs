@@ -13,6 +13,15 @@ const run = (world, request = {}) => runWeeklyBlog({ target: 'staging', slot: '2
 const withWorld = (t, options) => { const world = createWorld(options); t.after(() => world.cleanup()); return world; };
 const events = (world, name) => world.logs.filter((entry) => entry.event === name);
 
+test('manual request.topic generates the grounded post even when one weekly slot remains unmet', (t) => {
+  const world = withWorld(t, { queue: [] });
+  assert.throws(() => run(world, { topic: 'Coffee Shops' }), /cadence content deficit/);
+  assert.deepEqual(world.generated.map((entry) => entry.title), ['Coffee Shops']);
+  assert.deepEqual(attemptsOf(world).map((attempt) => attempt.outcome), ['consumed']);
+  assert.ok(attemptsOf(world)[0].topic_key.startsWith('manual:'));
+  assert.equal(events(world, 'intent-skipped').some((event) => event.reason === 'invalid topic'), false);
+});
+
 test('embedded downtown variants supply one runner intent without changing durable queue keys', (t) => {
   const businesses = BUSINESSES.map(row => ({ ...row, description: `${row.description} Downtown shops are worth visiting.` }));
   const queue = [topic('downtown-one', 'Is Liberty Village, Toronto Downtown?'),

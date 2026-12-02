@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { claimWeeklyInventoryDiscovery, eligibleInventory, inspectTopicSupply, recordTopicSupplyIncident, runInventoryRefill, topicSupplyInputIdentity } from '../../ops/exedev-runner/runner.mjs';
+import { claimWeeklyInventoryDiscovery, eligibleInventory, inspectTopicSupply, recordTopicSupplyIncident, runInventoryRefill, runWeeklyBlog, topicSupplyInputIdentity } from '../../ops/exedev-runner/runner.mjs';
 import { appendDiscoveredTopics, discoverTopics, evaluateTopicEligibility, topicSupplyMetadata, validTopicRetirement } from '../../scripts/automation/topic-queue.mjs';
 import { createWorld, modules, topic } from './fake-cadence.mjs';
 
@@ -230,4 +230,84 @@ test('a malformed queued alias cannot suppress or retire a qualified replacement
   assert.equal(result.added.length, 1);
   const recheck = await appendDiscoveredTopics({ version: 1, topics: [malformed, valid] }, [], fixture);
   assert.equal(recheck.retired.some((row) => row.key === valid.key), false);
+});
+
+test('cadence census CLI failure records unavailable supply and returns control to the discovery owner', (t) => {
+  const world = createWorld(supplyFixture());
+  t.after(() => world.cleanup());
+  const cli = world.deps.cli;
+  world.deps.cli = (args, ...rest) => {
+    if (args[0] === 'cadence' && args[1] === 'consumed') throw Object.assign(new Error('private fixture transport details'), { cliFailure: { reason: 'cli-operation' } });
+    return cli(args, ...rest);
+  };
+  const health = inspectTopicSupply({ target: 'staging', deps: world.deps });
+  assert.equal(health.complete, false);
+  assert.equal(health.normalLabel, 'unavailable');
+  const incident = JSON.parse(fs.readFileSync(path.join(world.stateRoot, 'topic-supply/staging/incident.json')));
+  assert.equal(incident.code, 'TOPIC_SUPPLY_UNAVAILABLE');
+  assert.equal(incident.normal, null);
+  assert.doesNotMatch(JSON.stringify(world.logs), /private fixture transport details/);
+});
+
+test('an unavailable inventory export does not block the weekly blog flow', (t) => {
+  const world = createWorld(supplyFixture());
+  t.after(() => world.cleanup());
+  const snapshot = world.deps.exportSnapshot;
+  let exports = 0;
+  world.deps.exportSnapshot = () => {
+    if (++exports === 1) throw Object.assign(new Error('private fixture export details'), { cliFailure: { reason: 'cli-operation' } });
+    return snapshot();
+  };
+  const result = runWeeklyBlog({ target: 'staging', slot: 'supply-census-outage', deps: world.deps });
+  assert.equal(result.cadenceMet, true);
+  assert.equal(world.generated.length, 2);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(world.stateRoot, 'topic-supply/staging/incident.json'))).code, 'TOPIC_SUPPLY_UNAVAILABLE');
+});
+
+test('a corrupt incident file is replaced with unavailable evidence while the weekly blog continues', (t) => {
+  const world = createWorld(supplyFixture());
+  t.after(() => world.cleanup());
+  const file = path.join(world.stateRoot, 'topic-supply/staging/incident.json');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, '{broken');
+  const result = runWeeklyBlog({ target: 'staging', slot: 'supply-incident-corrupt', deps: world.deps });
+  assert.equal(result.cadenceMet, true);
+  assert.equal(world.generated.length, 2);
+  assert.equal(JSON.parse(fs.readFileSync(file)).code, 'TOPIC_SUPPLY_UNAVAILABLE');
+});
+
+test('an unwritable incident path reports unavailable persistence without blocking the weekly blog', (t) => {
+  const fixture = supplyFixture();
+  const world = createWorld({ ...fixture, queue: fixture.queue.slice(0, 7) });
+  t.after(() => world.cleanup());
+  fs.writeFileSync(path.join(world.stateRoot, 'topic-supply'), 'fixture path obstruction');
+  assert.equal(runWeeklyBlog({ target: 'staging', slot: 'supply-incident-unwritable', deps: world.deps }).cadenceMet, true);
+  assert.equal(world.generated.length, 2);
+  assert.ok(world.logs.some((event) => event.event === 'topic-supply-incident-unavailable'));
+  assert.equal(world.logs.find((event) => event.event === 'cadence-inventory').normalLabel, 'unavailable');
+});
+
+test('target shortfall at eight to fifteen never adds refill source runs; low-water permits a capped refill', (t) => {
+  for (const count of [8, 9, 15]) {
+    const fixture = supplyFixture();
+    const world = createWorld({ ...fixture, queue: fixture.queue.slice(0, count) });
+    t.after(() => world.cleanup());
+    let discoveries = 0;
+    world.deps.replenish = () => { discoveries++; };
+    assert.equal(runWeeklyBlog({ target: 'staging', slot: `supply-cost-${count}`, deps: world.deps }).cadenceMet, true);
+    assert.equal(discoveries, 0, `normal ${count} is above low-water even though the target is unmet`);
+  }
+  const fixture = supplyFixture();
+  const world = createWorld({ ...fixture, queue: fixture.queue.slice(0, 9) });
+  t.after(() => world.cleanup());
+  let discoveries = 1; // The existing Monday discovery owns the regular run.
+  world.deps.replenish = (week, input) => runInventoryRefill({ root: world.stateRoot, target: 'staging', week, input: topicSupplyInputIdentity(input), lookup: () => null,
+    discover: () => { discoveries++; }, submit: () => ({ id: null, success: true }) });
+  assert.equal(runWeeklyBlog({ target: 'staging', slot: 'supply-cost-wednesday', deps: world.deps }).cadenceMet, true);
+  assert.equal(discoveries, 1);
+  world.now = new Date('2026-10-04T16:00:00Z');
+  assert.equal(runWeeklyBlog({ target: 'staging', slot: 'supply-cost-sunday', deps: world.deps }).cadenceMet, true);
+  assert.equal(discoveries, 2, 'consuming two of nine makes seven and permits one low-water refill');
+  runWeeklyBlog({ target: 'staging', slot: 'supply-cost-sunday-replay', deps: world.deps });
+  assert.equal(discoveries, 2, 'the unchanged empty input cannot spend another discovery call');
 });

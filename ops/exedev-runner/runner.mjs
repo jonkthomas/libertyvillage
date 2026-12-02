@@ -932,7 +932,7 @@ function blogCandidate(run, entry, snapshot, { reserve = false, consumed = new S
 }
 
 function queueEntries(run, snapshot) {
-  if (run.request.topic) return [{ title: run.request.topic, key: `manual:${createHash('sha256').update(run.request.topic).digest('hex').slice(0, 32)}` }];
+  if (run.request.topic) return [{ kind: 'blog', title: run.request.topic, key: `manual:${createHash('sha256').update(run.request.topic).digest('hex').slice(0, 32)}` }];
   const entries = (Array.isArray(snapshot.queue?.topics) ? snapshot.queue.topics : []).filter((entry) => entry?.kind === 'blog');
   return run.deps.modules.rankQueuedTopics?.(entries) ?? entries;
 }
@@ -1043,7 +1043,9 @@ function writeInventoryState(file, value) {
 export function recordTopicSupplyIncident(root, target, week, health, now = new Date()) {
   if (!['staging', 'production', 'test'].includes(target)) throw new Error('invalid supply target');
   const file = path.join(root, 'topic-supply', target, 'incident.json');
-  const previous = fs.existsSync(file) ? readBoundedJson(file, 32768) : null;
+  let previous = null;
+  try { previous = fs.existsSync(file) ? readBoundedJson(file, 32768) : null; }
+  catch (error) { if (health.complete) throw error; } // An unavailable receipt may replace unreadable evidence.
   const at = new Date(now).toISOString();
   if (health.complete && !health.low) {
     if (previous?.state === 'open') writeInventoryState(file, { ...previous, state: 'recovered', recoveredAt: at });
@@ -1060,17 +1062,33 @@ export function recordTopicSupplyIncident(root, target, week, health, now = new 
   return incident;
 }
 
+function observeTopicSupply({ target, week, deps, measure }) {
+  let health, incident;
+  try {
+    health = measure();
+    incident = recordTopicSupplyIncident(deps.stateRoot, target, week, health, deps.now());
+  } catch (error) {
+    deps.log('topic-supply-census-unavailable', { week, reason: failureReason(error) });
+    health = { ...deps.modules.topicSupplyHealth(0, { complete: false }), normal: null,
+      reserve: null, seasonal: null, scanned: 0, rejected: { 'census unavailable': 1 } };
+    try { incident = recordTopicSupplyIncident(deps.stateRoot, target, week, health, deps.now()); }
+    catch (recordError) { deps.log('topic-supply-incident-unavailable', { week, reason: failureReason(recordError) }); }
+  }
+  if (incident) deps.log('topic-supply-incident', incident);
+  deps.onTopicSupplyIncident?.(incident ?? null);
+  return health;
+}
+
 export function inspectTopicSupply({ target, deps }) {
   const week = deps.modules.weekStartUtc(deps.now());
-  const call = cadenceCaller(deps, target, week);
-  const run = { deps, request: {}, consumed: new Set(call('consumed')),
-    weekFingerprints: new Set(call('status').attempts.filter((attempt) => attempt.lane === 'content').map((attempt) => attempt.intent_fingerprint)),
-    reservedCategories: new Set(call('reserve-budget').categories) };
-  const health = eligibleInventory(run, deps.exportSnapshot());
+  const health = observeTopicSupply({ target, week, deps, measure: () => {
+    const call = cadenceCaller(deps, target, week);
+    const run = { deps, request: {}, consumed: new Set(call('consumed')),
+      weekFingerprints: new Set(call('status').attempts.filter((attempt) => attempt.lane === 'content').map((attempt) => attempt.intent_fingerprint)),
+      reservedCategories: new Set(call('reserve-budget').categories) };
+    return eligibleInventory(run, deps.exportSnapshot());
+  } });
   deps.log('topic-supply-health', { week, ...health });
-  const incident = recordTopicSupplyIncident(deps.stateRoot, target, week, health, deps.now());
-  if (incident) deps.log('topic-supply-incident', incident);
-  deps.onTopicSupplyIncident?.(incident);
   return health;
 }
 
@@ -1379,23 +1397,21 @@ export function runWeeklyBlog({ target, slot, request = {}, deps }) {
     const resumed = continueEvidence(run, evidence, false);
     if (['pending','held','uncounted','deferred'].includes(resumed.state)) throw new Error('evidence publication pending');
   }
-  // Inventory is eligibility, not queue length. Refill toward sixteen;
-  // export again only after the trusted discovery
+  // Weekly discovery tops up toward sixteen. Extra source calls require low
+  // water, so an evidence ceiling between eight and sixteen adds no spend.
+  // Export again only after the trusted discovery
   // submission has passed its own gate/smoke. Empty discovery remains a deficit.
   if (!request.topic) {
-    const before = eligibleInventory(run, deps.exportSnapshot());
+    const before = observeTopicSupply({ target, week, deps, measure: () => eligibleInventory(run, deps.exportSnapshot()) });
     deps.log('cadence-inventory', { week, ...before });
-    let after = before;
-    if (before.complete && !before.targetMet && typeof deps.replenish === 'function') {
+    if (before.complete && before.low && typeof deps.replenish === 'function') {
       try { deps.replenish(week, { snapshot: deps.exportSnapshot(), consumed: [...new Set([...consumed, ...run.weekFingerprints])] }); }
       catch (error) { deps.log('cadence-inventory-replenish-failed', { week, reason: failureReason(error) }); }
       // Discovery may have written a queue file without passing its trusted
       // gate. Export restores the DB snapshot before any blog generator spend.
-      after = eligibleInventory(run, deps.exportSnapshot());
+      const after = observeTopicSupply({ target, week, deps, measure: () => eligibleInventory(run, deps.exportSnapshot()) });
       deps.log('cadence-inventory-recheck', { week, ...after });
     }
-    const incident = recordTopicSupplyIncident(deps.stateRoot, target, week, after, deps.now());
-    if (incident) { deps.log('topic-supply-incident', incident); deps.onTopicSupplyIncident?.(incident); }
   }
   if (count.contentCount >= CADENCE.contentGoal) return { cadenceMet: true, noChanges: true, contentCount: count.contentCount };
   deps.log('cadence-plan', { week, phase: run.policy.phase, reserveAllowed: run.policy.reserveAllowed });
