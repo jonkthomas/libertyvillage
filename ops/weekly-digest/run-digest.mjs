@@ -118,7 +118,7 @@ async function main() {
   }
   log(`posted in window: ${posted.length}`);
   let output = null;
-  try { output = await fetchWeeklyOutputOnVm(lastCompletedIsoWeek(now)); }
+  try { output = await fetchWeeklyOutputOnVm(lastCompletedIsoWeek(now), vmExec, { log }); }
   catch { notes.push('Published output unavailable; scoreboard is unknown.'); }
 
   // 3. Queue state (timers + hold)

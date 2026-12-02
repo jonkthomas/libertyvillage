@@ -73,7 +73,7 @@ export function incidentText(incident) {
   return `Liberty Village: ${incident.target}/${incident.job}, ${incident.slot}, ${incident.stage}: ${code}. Owner: operator; inspect the private receipts and restore the failed stage. Ref: ${incidentKey(incident)}`;
 }
 
-/** Known rejection/missing route may fall back; timeout/crash stays unknown. */
+/** Known rejection/pre-connect failure may fall back; ambiguous sends stay unknown. */
 export async function deliverIncident({ incident, stateFile, webhook, hermes, now = new Date().toISOString(), receipts = [], send = fetch }) {
   const key = incidentKey(incident);
   fs.mkdirSync(path.dirname(stateFile), { recursive: true, mode: 0o700 });
@@ -113,7 +113,12 @@ export async function deliverIncident({ incident, stateFile, webhook, hermes, no
         if (res.ok) return persist('sent', 'webhook');
         // A server-side failure can occur after accepting a message.
         if (res.status >= 500) return persist('unknown', 'webhook');
-      } catch { return persist('unknown', 'webhook'); }
+      } catch (error) {
+        // These failures happen before connecting/sending. A generic timeout,
+        // reset or socket failure may follow acceptance and must stay unknown.
+        const code = error?.cause?.code ?? error?.code;
+        if (!['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH', 'ENETDOWN', 'EHOSTDOWN', 'UND_ERR_CONNECT_TIMEOUT'].includes(code)) return persist('unknown', 'webhook');
+      }
     }
     if (hermes) {
       persist('sending', 'hermes');

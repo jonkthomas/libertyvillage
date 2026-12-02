@@ -84,13 +84,35 @@ PY`, { asRoot: true, timeoutMs: 60_000 });
   return JSON.parse(out.trim());
 }
 
-export async function fetchWeeklyOutputOnVm({ weekStart }, execute = vmExec) {
+export async function fetchWeeklyOutputOnVm({ weekStart }, execute = vmExec, {
+  sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), log = () => {},
+} = {}) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(weekStart ?? '')) throw new Error('invalid output week');
-  const out = await execute(`set -e
-cd /srv/lv-runner/repo
-set -a; . /etc/lv-runner.env; . /etc/lv-runner-production.env; set +a
-node ops/weekly-digest/lib/output-status.mjs --week-start '${weekStart}' --target production`, { asRoot: true, timeoutMs: 90_000 });
-  return JSON.parse(out.trim());
+  // The launcher holds this lock through checkout, npm ci and job execution.
+  // Never load Node modules from the checkout while a runner can replace them.
+  const script = `set -e
+if [ -e /run/lv-runner/global.lock ]; then
+  exec 9</run/lv-runner/global.lock
+  flock -s -n 9 || { echo '{"digestRead":"checkout-busy"}'; exit 0; }
+fi
+if output=$(
+set -e
+cd /srv/lv-runner/repo || exit 1
+set -a; . /etc/lv-runner.env || exit 1; . /etc/lv-runner-production.env || exit 1; set +a
+node ops/weekly-digest/lib/output-status.mjs --week-start '${weekStart}' --target production
+); then printf '%s\\n' "$output"
+else echo '{"digestRead":"checkout-unavailable"}'; fi`;
+  // EST Monday 08:00 overlaps discover-businesses at 13:00 UTC. If the
+  // checkout/lock is unavailable, allow that window to finish (two 5-min waits).
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const out = await execute(script, { asRoot: true, timeoutMs: 90_000 });
+    const result = JSON.parse(out.trim());
+    const retry = ['checkout-busy', 'checkout-unavailable'].includes(result?.digestRead);
+    log(`weekly output read attempt ${attempt}/3: ${retry ? result.digestRead : 'complete'}`);
+    if (!retry) return result;
+    if (attempt < 3) { log('weekly output read retry in 300000ms'); await sleep(300_000); }
+  }
+  throw new Error('weekly output evidence unavailable after 3 attempts');
 }
 
 /** Timer queue state + hold file. Uses systemd 255 JSON output. */
