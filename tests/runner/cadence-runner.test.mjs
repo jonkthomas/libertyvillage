@@ -261,13 +261,16 @@ test('eligible normal inventory excludes intents also counted as disjoint reserv
   assert.equal(inventory.low, true);
 });
 
-test('weekly discovery claim survives empty results, retries, and target/week boundaries', (t) => {
+test('weekly discovery claim resumes a running identity and separates target/week boundaries', (t) => {
   const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'lv-inventory-claim-'));
   t.after(() => fs.rmSync(stateRoot, { recursive: true, force: true }));
-  assert.equal(claimWeeklyInventoryDiscovery(stateRoot, 'staging', '2026-09-28'), true);
-  assert.equal(claimWeeklyInventoryDiscovery(stateRoot, 'staging', '2026-09-28'), false, 'no-submission discovery is still spent');
-  assert.equal(claimWeeklyInventoryDiscovery(stateRoot, 'staging', '2026-10-05'), true);
-  assert.equal(claimWeeklyInventoryDiscovery(stateRoot, 'production', '2026-09-28'), true);
+  const first = claimWeeklyInventoryDiscovery(stateRoot, 'staging', '2026-09-28');
+  assert.equal(first.resume, false);
+  const resumed = claimWeeklyInventoryDiscovery(stateRoot, 'staging', '2026-09-28');
+  assert.equal(resumed.resume, true);
+  assert.equal(resumed.slot, first.slot);
+  assert.equal(claimWeeklyInventoryDiscovery(stateRoot, 'staging', '2026-10-05').resume, false);
+  assert.equal(claimWeeklyInventoryDiscovery(stateRoot, 'production', '2026-09-28').resume, false);
   assert.throws(() => claimWeeklyInventoryDiscovery(stateRoot, '../production', '2026-09-28'), /invalid inventory claim/);
 });
 

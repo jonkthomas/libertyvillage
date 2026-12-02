@@ -1006,7 +1006,7 @@ export function eligibleInventory(run, snapshot) {
   // bakery/salon guide cannot also fill a directory reserve slot on Sunday.
   const reserveFingerprints = new Set(reserves.map((candidate) => candidate.fingerprint));
   const normal = new Set();
-  const near = new Set(reserves.map((candidate) => run.deps.modules.nearDuplicateKey(candidate.title)));
+  const near = new Set(reserves.flatMap((candidate) => run.deps.modules.existingIntentKeys(candidate.title)));
   const rejected = {};
   const entries = queueEntries(run, snapshot);
   let scanned = 0;
@@ -1015,17 +1015,17 @@ export function eligibleInventory(run, snapshot) {
   for (const entry of entries.slice(0, limit)) {
     scanned++;
     const candidate = blogCandidate(run, entry, snapshot);
-    const key = !candidate.skip && run.deps.modules.nearDuplicateKey(candidate.title);
-    const reason = candidate.skip || (reserveFingerprints.has(candidate.fingerprint) ? 'reserve intent' : normal.has(candidate.fingerprint) || near.has(key) ? 'duplicate queue intent' : null);
+    const keys = candidate.skip ? [] : run.deps.modules.existingIntentKeys(candidate.title);
+    const reason = candidate.skip || (reserveFingerprints.has(candidate.fingerprint) ? 'reserve intent' : normal.has(candidate.fingerprint) || keys.some((key) => near.has(key)) ? 'duplicate queue intent' : null);
     if (reason) { rejected[reason] = (rejected[reason] ?? 0) + 1; continue; }
-    near.add(key);
+    for (const key of keys) near.add(key);
     // A limited calendar window can be used now, but never promises eight
     // weeks of stock. Report it separately from evergreen normal capacity.
     if (candidate.seasonal) { seasonal++; continue; }
     normal.add(candidate.fingerprint);
     if (normal.size >= run.deps.modules.SUPPLY.target) break;
   }
-  return { ...run.deps.modules.topicSupplyHealth(normal.size, { complete: !snapshot.queue?.unavailable && (normal.size >= 16 || entries.length <= limit) }),
+  return { ...run.deps.modules.topicSupplyHealth(normal.size, { complete: Array.isArray(snapshot.queue?.topics) && !snapshot.queue?.unavailable && (normal.size >= 16 || entries.length <= limit) }),
     reserve: reserves.length, seasonal, scanned, rejected };
 }
 
@@ -1058,6 +1058,20 @@ export function recordTopicSupplyIncident(root, target, week, health, now = new 
     nextAction: health.complete ? 'Review rejected intents and add verified directory facts; retry bounded topic discovery.' : 'Restore a complete bounded queue census before claiming supply.' };
   writeInventoryState(file, incident);
   return incident;
+}
+
+export function inspectTopicSupply({ target, deps }) {
+  const week = deps.modules.weekStartUtc(deps.now());
+  const call = cadenceCaller(deps, target, week);
+  const run = { deps, request: {}, consumed: new Set(call('consumed')),
+    weekFingerprints: new Set(call('status').attempts.filter((attempt) => attempt.lane === 'content').map((attempt) => attempt.intent_fingerprint)),
+    reservedCategories: new Set(call('reserve-budget').categories) };
+  const health = eligibleInventory(run, deps.exportSnapshot());
+  deps.log('topic-supply-health', { week, ...health });
+  const incident = recordTopicSupplyIncident(deps.stateRoot, target, week, health, deps.now());
+  if (incident) deps.log('topic-supply-incident', incident);
+  deps.onTopicSupplyIncident?.(incident);
+  return health;
 }
 
 function nextCandidate(run, snapshot, { normal, reserve }) {
@@ -1842,7 +1856,7 @@ async function trustedModules(root) {
     rankQueuedTopics: (entries) => [...entries].sort((a, b) => (Number(queue.growthHints(b).score) || 0) - (Number(queue.growthHints(a).score) || 0)),
     weekStartUtc: cadence.weekStartUtc, checkTopicGroundability: (input) => queue.checkTopicGroundability({ ...input, redirects }), reserveGuideEligibility: queue.reserveGuideEligibility,
     evaluateTopicEligibility: (entry, input) => queue.evaluateTopicEligibility(entry, { ...input, redirects }),
-    nearDuplicateKey: queue.nearDuplicateKey, SUPPLY: queue.SUPPLY, topicSupplyHealth: queue.topicSupplyHealth,
+    existingIntentKeys: queue.existingIntentKeys, SUPPLY: queue.SUPPLY, topicSupplyHealth: queue.topicSupplyHealth,
     buildSourcePack: pack.buildSourcePack, verifySourcePack: pack.verifySourcePack, canonicalJson: pack.canonicalJson, checkDraftAgainstPack: pack.checkDraftAgainstPack,
     roundupPackDigest: evidence.roundupPackDigest, isoWeekOf: roundup.isoWeekOf, roundupSlug: roundup.roundupSlug,
     roundupPublication: roundupMode.ROUNDUP_PUBLICATION, roundupCoverageErrors: validate.roundupCoverageErrors,
@@ -1862,23 +1876,67 @@ function exportSnapshot(target, log) {
   };
 }
 
-// The runner is single-instance under global.lock, but an empty/failed source
-// produces no submission to find by idempotency key. Persist the *attempt* before
-// discovery so a restart cannot spend the same weekly source call repeatedly.
-export function claimWeeklyInventoryDiscovery(root, target, week) {
+export function topicSupplyInputIdentity({ snapshot, consumed = [] }) {
+  const ordered = (value) => Array.isArray(value) ? value.map(ordered) : value && typeof value === 'object'
+    ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, ordered(value[key])])) : value;
+  const records = (values) => [...(values ?? [])].sort((a, b) => String(a.key ?? a.slug).localeCompare(String(b.key ?? b.slug)));
+  return createHash('sha256').update(JSON.stringify(ordered({ queue: records(snapshot.queue?.topics), businesses: records(snapshot.businesses),
+    posts: records(snapshot.posts), services: records(snapshot.services), topics: records(snapshot.topics), consumed: [...consumed].sort() }))).digest('hex');
+}
+
+// Single runner/global.lock; the outcome, not a pre-attempt weekly marker,
+// suppresses repeat input. Three attempts per input and six per week bound cost.
+export function claimWeeklyInventoryDiscovery(root, target, week, input = 'legacy') {
   if (!['staging', 'production'].includes(target) || !/^\d{4}-\d{2}-\d{2}$/.test(week)) throw new Error('invalid inventory claim');
+  if (!/^(?:legacy|[a-f0-9]{64})$/.test(input)) throw new Error('invalid inventory input');
   const dir = path.join(root, 'inventory-discovery', target);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const marker = path.join(dir, `${week}.json`);
-  let fd;
-  try { fd = fs.openSync(marker, 'wx', 0o600); }
-  catch (error) {
-    if (error.code === 'EEXIST') return false;
+  const marker = path.join(dir, `${week}-outcomes.json`);
+  const state = fs.existsSync(marker) ? readBoundedJson(marker, 32768) : { target, week, attempts: [] };
+  const same = state.attempts.filter((attempt) => attempt.input === input);
+  const previous = same.at(-1);
+  if (['running', 'pending'].includes(previous?.outcome)) return { marker, ...previous, resume: true };
+  if (['success', 'empty'].includes(previous?.outcome) || same.length >= 3 || state.attempts.length >= 6) return null;
+  const attempt = { input, number: state.attempts.length + 1, slot: `${week.replaceAll('-', '')}-inventory-${input.slice(0, 12)}-${state.attempts.length + 1}`, outcome: 'running' };
+  state.attempts.push(attempt);
+  writeInventoryState(marker, state);
+  return { marker, ...attempt, resume: false };
+}
+
+function finishInventoryDiscovery(claim, outcome) {
+  const state = readBoundedJson(claim.marker, 32768);
+  const attempt = state.attempts.find((item) => item.number === claim.number && item.input === claim.input);
+  if (!attempt) throw new Error('inventory outcome missing claim');
+  attempt.outcome = outcome;
+  writeInventoryState(claim.marker, state);
+}
+
+export function runInventoryRefill({ root, target, week, input, lookup: find, discover, submit }) {
+  const claim = claimWeeklyInventoryDiscovery(root, target, week, input);
+  if (!claim) return { noChanges: true, reason: 'inventory-input-complete-or-budget-spent' };
+  let phase = 'lookup';
+  try {
+    const prior = find(claim.slot);
+    if (prior) { finishInventoryDiscovery(claim, 'success'); return prior; }
+    if (claim.resume) {
+      // Crash with no durable submission: record failure, then allow a bounded
+      // fresh bounded attempt instead of suppressing the week.
+      finishInventoryDiscovery(claim, 'failed');
+      return runInventoryRefill({ root, target, week, input, lookup: find, discover, submit });
+    }
+    phase = 'discovery';
+    discover();
+    phase = 'submission';
+    const result = submit(claim.slot);
+    if (!result?.success) throw new Error('inventory publication not verified');
+    finishInventoryDiscovery(claim, result.id == null ? 'empty' : 'success');
+    return result;
+  } catch (error) {
+    // Uncertain publication resumes its existing idempotency key; it must not
+    // create a fresh submission while deploy/smoke/model availability is pending.
+    const terminal = error?.message === 'gate blocked or rejected' || ['cli-validation', 'cli-conflict'].includes(error?.cliFailure?.reason);
+    finishInventoryDiscovery(claim, phase === 'discovery' || terminal ? 'failed' : 'pending');
     throw error;
   }
-  try { fs.writeSync(fd, JSON.stringify({ target, week, attempted: true }) + '\n'); fs.fsyncSync(fd); }
-  finally { fs.closeSync(fd); }
-  return true;
 }
 
 async function cadenceDeps(job, target, slot, log, notifications = null) {
@@ -1891,15 +1949,13 @@ async function cadenceDeps(job, target, slot, log, notifications = null) {
     exportSnapshot: () => exportSnapshot(target, log),
     generate: (title) => generator('weekly-blog', slot, { title }, false, log),
     source: (script, args) => source(script, args, job, log),
+    onTopicSupplyIncident: (incident) => { if (notifications) notifications.topicSupplyIncident = incident; },
     ...(onFallbackJudge ? { onFallbackJudge } : {}),
-    replenish: (week) => {
-      const refillSlot = `${week.replaceAll('-', '')}-inventory`;
-      const prior = lookup('topic-discovery', target, refillSlot, log, notifications);
-      if (prior) return prior;
-      if (!claimWeeklyInventoryDiscovery(stateRoot, target, week)) return { noChanges: true, reason: 'weekly-discovery-already-attempted' };
-      source('scripts/automation/topic-queue.mjs', ['discover'], 'topic-discovery', log);
-      return submitAndGate('topic-discovery', target, refillSlot, log, [], null, notifications);
-    },
+    replenish: (week, censusInput) => runInventoryRefill({ root: stateRoot, target, week, input: topicSupplyInputIdentity(censusInput),
+      lookup: (refillSlot) => lookup('topic-discovery', target, refillSlot, log, notifications),
+      discover: () => source('scripts/automation/topic-queue.mjs', ['discover'], 'topic-discovery', log),
+      submit: (refillSlot) => submitAndGate('topic-discovery', target, refillSlot, log, [], null, notifications),
+    }),
     discoverEvidence: (evidence, category, allowSource) => discoverEvidence(evidence, category, target, log, allowSource, notifications),
     evidenceLive: (submissionId) => liveBusinessSlugs(submissionId, target),
   };
@@ -2048,12 +2104,15 @@ async function runJob(job, target, slot, request, log, notifications = {}) {
   }
   if (job === 'seo-improvements') return runRefresh(target, slot, request, log, notifications);
   const previous = job === 'news' && request.dryRun ? null : lookup(job, target, slot, log, notifications);
-  if (previous) return previous;
+  if (previous) return job === 'topic-discovery'
+    ? { ...previous, topicSupply: inspectTopicSupply({ target, deps: await cadenceDeps(job, target, slot, log, notifications) }) } : previous;
   cli(['export', '--root', '.', '--target', target]);
   logLine(log, 'export');
   if (job === 'topic-discovery') {
+    inspectTopicSupply({ target, deps: await cadenceDeps(job, target, slot, log, notifications) });
     source('scripts/automation/topic-queue.mjs', ['discover'], job, log);
-    return submitAndGate(job, target, slot, log, [], null, notifications);
+    const result = submitAndGate(job, target, slot, log, [], null, notifications);
+    return { ...result, topicSupply: inspectTopicSupply({ target, deps: await cadenceDeps(job, target, slot, log, notifications) }) };
   }
   if (job === 'discover-businesses') {
     source('scripts/discover-businesses.mjs', ['--max=15'], job, log);

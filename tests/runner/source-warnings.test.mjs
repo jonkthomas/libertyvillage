@@ -8,5 +8,7 @@ test('a discovery source failure on stderr reaches the runner log as a bounded w
   assert.equal(result.code, 0);
   assert.deepEqual(sourceWarnings(result.stderr), ['topic discovery: PostHog source failed: buildPosthogLandingQuery is not a function']);
   assert.deepEqual(sourceWarnings(''), []);
+  assert.deepEqual(sourceWarnings('topic discovery: GSC source failed: demand unavailable; verified directory fallback only'),
+    ['topic discovery: GSC source failed: demand unavailable; verified directory fallback only']);
   assert.equal(sourceWarnings(`topic discovery: PostHog source failed: ${'x'.repeat(500)}`)[0].length, 200);
 });
