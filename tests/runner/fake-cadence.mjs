@@ -8,14 +8,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { weekStartUtc, roundupSlug as cadenceRoundupSlug } from '../../scripts/content/cadence.mjs';
-import { checkTopicGroundability, reserveGuideEligibility } from '../../scripts/automation/topic-queue.mjs';
+import { checkTopicGroundability, reserveGuideEligibility, evaluateTopicEligibility, nearDuplicateKey, SUPPLY, topicSupplyHealth } from '../../scripts/automation/topic-queue.mjs';
 import { buildSourcePack, verifySourcePack, canonicalJson, checkDraftAgainstPack } from '../../scripts/automation/blog-source-pack.mjs';
 import { roundupPackDigest } from '../../scripts/news-pilot/roundup-evidence.mjs';
 import { isoWeekOf, roundupSlug } from '../../scripts/news-pilot/roundup.mjs';
 import { ROUNDUP_PUBLICATION } from '../../scripts/content/roundup-mode.mjs';
 import { roundupCoverageErrors } from '../../scripts/content/validate.mjs';
 
-export const modules = Object.freeze({ weekStartUtc, checkTopicGroundability, reserveGuideEligibility, buildSourcePack, verifySourcePack, canonicalJson, checkDraftAgainstPack, roundupPackDigest, isoWeekOf, roundupSlug,
+export const modules = Object.freeze({ weekStartUtc, checkTopicGroundability, reserveGuideEligibility, evaluateTopicEligibility, nearDuplicateKey, SUPPLY, topicSupplyHealth, buildSourcePack, verifySourcePack, canonicalJson, checkDraftAgainstPack, roundupPackDigest, isoWeekOf, roundupSlug,
   roundupPublication: ROUNDUP_PUBLICATION, roundupCoverageErrors });
 
 const FAILED = new Set(['failed-before-submit', 'rejected', 'blocked', 'error']);

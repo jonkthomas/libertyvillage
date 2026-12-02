@@ -910,6 +910,12 @@ function resumeOpenAttempt(deps, ctx, attempt, token) {
 function blogCandidate(run, entry, snapshot, { reserve = false, consumed = new Set([...run.consumed, ...run.weekFingerprints]) } = {}) {
   const { checkTopicGroundability, buildSourcePack } = run.deps.modules;
   if (typeof entry?.title !== 'string' || !entry.title.trim() || typeof entry.key !== 'string' || !entry.key) return { skip: 'invalid-entry' };
+  if (!reserve) {
+    const checked = run.deps.modules.evaluateTopicEligibility(entry, { businesses: snapshot.businesses, publishedPosts: snapshot.posts,
+      services: snapshot.services, guides: snapshot.topics, consumedFingerprints: [...consumed], now: run.deps.now() });
+    return checked.ok ? { title: checked.editorialTitle, fingerprint: checked.fingerprint, topicKey: entry.key, pack: checked.pack, reserve: false, seasonal: checked.seasonal }
+      : { skip: checked.reason };
+  }
   const ground = checkTopicGroundability({ title: entry.title, kind: 'blog', businesses: snapshot.businesses, livePosts: snapshot.posts, services: snapshot.services, guides: snapshot.topics, consumedFingerprints: [...consumed] });
   if (!ground.ok) return { skip: ground.reason };
   if (!ground.fingerprint) return { skip: 'empty-fingerprint' };
@@ -985,7 +991,7 @@ function reserveEntries(run, snapshot, { retryKey = null } = {}) {
 }
 
 // Next distinct eligible intent, chosen BEFORE any generator spend.
-function eligibleInventory(run, snapshot) {
+export function eligibleInventory(run, snapshot) {
   const reserves = [];
   const used = new Set();
   for (const entry of reserveEntries(run, snapshot)) {
@@ -1000,12 +1006,58 @@ function eligibleInventory(run, snapshot) {
   // bakery/salon guide cannot also fill a directory reserve slot on Sunday.
   const reserveFingerprints = new Set(reserves.map((candidate) => candidate.fingerprint));
   const normal = new Set();
-  for (const entry of queueEntries(run, snapshot).slice(0, 100)) {
+  const near = new Set(reserves.map((candidate) => run.deps.modules.nearDuplicateKey(candidate.title)));
+  const rejected = {};
+  const entries = queueEntries(run, snapshot);
+  let scanned = 0;
+  let seasonal = 0;
+  const limit = run.deps.modules.SUPPLY.maxRows;
+  for (const entry of entries.slice(0, limit)) {
+    scanned++;
     const candidate = blogCandidate(run, entry, snapshot);
-    if (!candidate.skip && !run.weekFingerprints.has(candidate.fingerprint) && !reserveFingerprints.has(candidate.fingerprint)) normal.add(candidate.fingerprint);
-    if (normal.size >= 6) break;
+    const key = !candidate.skip && run.deps.modules.nearDuplicateKey(candidate.title);
+    const reason = candidate.skip || (reserveFingerprints.has(candidate.fingerprint) ? 'reserve intent' : normal.has(candidate.fingerprint) || near.has(key) ? 'duplicate queue intent' : null);
+    if (reason) { rejected[reason] = (rejected[reason] ?? 0) + 1; continue; }
+    near.add(key);
+    // A limited calendar window can be used now, but never promises eight
+    // weeks of stock. Report it separately from evergreen normal capacity.
+    if (candidate.seasonal) { seasonal++; continue; }
+    normal.add(candidate.fingerprint);
+    if (normal.size >= run.deps.modules.SUPPLY.target) break;
   }
-  return { normal: normal.size, reserve: reserves.length };
+  return { ...run.deps.modules.topicSupplyHealth(normal.size, { complete: !snapshot.queue?.unavailable && (normal.size >= 16 || entries.length <= limit) }),
+    reserve: reserves.length, seasonal, scanned, rejected };
+}
+
+function writeInventoryState(file, value) {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const temporary = `${file}.tmp`;
+  const fd = fs.openSync(temporary, 'w', 0o600);
+  try { fs.writeSync(fd, `${JSON.stringify(value)}\n`); fs.fsyncSync(fd); }
+  finally { fs.closeSync(fd); }
+  fs.renameSync(temporary, file);
+}
+
+// Data only: Order 2 owns Slack delivery/receipts. One durable open incident
+// per target, retaining identity until observed recovery at the low-water line.
+export function recordTopicSupplyIncident(root, target, week, health, now = new Date()) {
+  if (!['staging', 'production', 'test'].includes(target)) throw new Error('invalid supply target');
+  const file = path.join(root, 'topic-supply', target, 'incident.json');
+  const previous = fs.existsSync(file) ? readBoundedJson(file, 32768) : null;
+  const at = new Date(now).toISOString();
+  if (health.complete && !health.low) {
+    if (previous?.state === 'open') writeInventoryState(file, { ...previous, state: 'recovered', recoveredAt: at });
+    return null;
+  }
+  const incident = { id: previous?.state === 'open' ? previous.id : `topic-supply:${target}:${randomUUID()}`,
+    target, job: 'topic-discovery', stage: 'supply', week, state: 'open',
+    code: health.complete ? 'TOPIC_SUPPLY_LOW' : 'TOPIC_SUPPLY_UNAVAILABLE',
+    openedAt: previous?.state === 'open' ? previous.openedAt : at, observedAt: at,
+    normal: health.complete ? health.normal : null, normalLabel: health.normalLabel, targetCount: 16, lowWater: 8,
+    shortfall: health.shortfall, rejected: health.rejected, owner: 'topic-discovery',
+    nextAction: health.complete ? 'Review rejected intents and add verified directory facts; retry bounded topic discovery.' : 'Restore a complete bounded queue census before claiming supply.' };
+  writeInventoryState(file, incident);
+  return incident;
 }
 
 function nextCandidate(run, snapshot, { normal, reserve }) {
@@ -1313,21 +1365,23 @@ export function runWeeklyBlog({ target, slot, request = {}, deps }) {
     const resumed = continueEvidence(run, evidence, false);
     if (['pending','held','uncounted','deferred'].includes(resumed.state)) throw new Error('evidence publication pending');
   }
-  // Inventory is eligibility, not queue length. Discover once per ISO week
-  // when either floor is short; export again only after the trusted discovery
+  // Inventory is eligibility, not queue length. Refill toward sixteen;
+  // export again only after the trusted discovery
   // submission has passed its own gate/smoke. Empty discovery remains a deficit.
   if (!request.topic) {
     const before = eligibleInventory(run, deps.exportSnapshot());
-    const low = before.normal < 6 || before.reserve < 2;
-    deps.log('cadence-inventory', { week, ...before, low });
-    if (low && typeof deps.replenish === 'function') {
-      try { deps.replenish(week); }
+    deps.log('cadence-inventory', { week, ...before });
+    let after = before;
+    if (before.complete && !before.targetMet && typeof deps.replenish === 'function') {
+      try { deps.replenish(week, { snapshot: deps.exportSnapshot(), consumed: [...new Set([...consumed, ...run.weekFingerprints])] }); }
       catch (error) { deps.log('cadence-inventory-replenish-failed', { week, reason: failureReason(error) }); }
       // Discovery may have written a queue file without passing its trusted
       // gate. Export restores the DB snapshot before any blog generator spend.
-      const after = eligibleInventory(run, deps.exportSnapshot());
-      deps.log('cadence-inventory-recheck', { week, ...after, low: after.normal < 6 || after.reserve < 2 });
+      after = eligibleInventory(run, deps.exportSnapshot());
+      deps.log('cadence-inventory-recheck', { week, ...after });
     }
+    const incident = recordTopicSupplyIncident(deps.stateRoot, target, week, after, deps.now());
+    if (incident) { deps.log('topic-supply-incident', incident); deps.onTopicSupplyIncident?.(incident); }
   }
   if (count.contentCount >= CADENCE.contentGoal) return { cadenceMet: true, noChanges: true, contentCount: count.contentCount };
   deps.log('cadence-plan', { week, phase: run.policy.phase, reserveAllowed: run.policy.reserveAllowed });
@@ -1787,6 +1841,8 @@ async function trustedModules(root) {
   return {
     rankQueuedTopics: (entries) => [...entries].sort((a, b) => (Number(queue.growthHints(b).score) || 0) - (Number(queue.growthHints(a).score) || 0)),
     weekStartUtc: cadence.weekStartUtc, checkTopicGroundability: (input) => queue.checkTopicGroundability({ ...input, redirects }), reserveGuideEligibility: queue.reserveGuideEligibility,
+    evaluateTopicEligibility: (entry, input) => queue.evaluateTopicEligibility(entry, { ...input, redirects }),
+    nearDuplicateKey: queue.nearDuplicateKey, SUPPLY: queue.SUPPLY, topicSupplyHealth: queue.topicSupplyHealth,
     buildSourcePack: pack.buildSourcePack, verifySourcePack: pack.verifySourcePack, canonicalJson: pack.canonicalJson, checkDraftAgainstPack: pack.checkDraftAgainstPack,
     roundupPackDigest: evidence.roundupPackDigest, isoWeekOf: roundup.isoWeekOf, roundupSlug: roundup.roundupSlug,
     roundupPublication: roundupMode.ROUNDUP_PUBLICATION, roundupCoverageErrors: validate.roundupCoverageErrors,
@@ -1797,9 +1853,12 @@ function exportSnapshot(target, log) {
   cli(['export', '--root', '.', '--target', target]);
   logLine(log, 'export');
   const data = (name) => readJson(path.join(repo, 'data', name));
+  let queue;
+  try { queue = readBoundedJson(path.join(repo, 'data/topic-queue.json'), 8 * 1024 * 1024); }
+  catch { queue = { topics: [], unavailable: true }; logLine(log, 'topic-supply-census-unavailable', { reason: 'unreadable-or-oversized-queue' }); }
   return {
     businesses: data('businesses.json'), posts: data('posts.json'), services: data('services.json'), topics: data('topics.json'),
-    queue: data('topic-queue.json'), snapshotId: readJson(path.join(repo, '.content-export', 'manifest.json')).snapshot_id,
+    queue, snapshotId: readJson(path.join(repo, '.content-export', 'manifest.json')).snapshot_id,
   };
 }
 

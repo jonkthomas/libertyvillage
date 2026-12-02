@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { extractReferencedBusinesses, operationalPremisesIn, parkingPremiseIn, recordSupportsPremise } from '../lib/referenced-businesses.mjs';
 import { lintPost } from '../blog-lint.mjs';
 import { validateRecord } from '../content/validate.mjs';
+import { directoryFactText, directoryTopicPremises } from './topic-calendar.mjs';
 
 export const SOURCE_PACK_SCHEMA = Object.freeze({
   schemaVersion: 'cq-blog-source-pack/v2',
@@ -17,8 +18,8 @@ export const SOURCE_PACK_SCHEMA = Object.freeze({
   maxSerializedCharacters: 64000,
 });
 
-const FACT_FIELDS = ['address', 'description', 'hours', 'phone', 'website', 'proTip', 'answerBlock', 'tags'];
-const NOISE = new Set(['liberty', 'village', 'toronto', 'best', 'guide', 'near', 'the', 'and', 'for', 'with', 'in', 'to', 'a', 'of', 'restaurants', 'restaurant']);
+const FACT_FIELDS = ['address', 'description', 'subcategory', 'hours', 'phone', 'website', 'proTip', 'answerBlock', 'tags'];
+const NOISE = new Set(['liberty', 'village', 'toronto', 'best', 'guide', 'near', 'the', 'and', 'for', 'with', 'in', 'to', 'a', 'of', 'restaurants', 'restaurant', 'dining', 'cuisine', 'neighbourhood', 'directory']);
 const array = (value) => Array.isArray(value) ? value : [];
 const slugs = (items) => [...new Set(array(items).map((item) => typeof item === 'string' ? item : item?.slug).filter((item) => typeof item === 'string' && item))].sort();
 const tokens = (value) => [...new Set(String(value ?? '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').split(' ').filter((word) => word.length > 2 && !NOISE.has(word)).map((word) => word.replace(/s$/, '')))];
@@ -55,10 +56,13 @@ export function buildSourcePack({ topic, businesses, posts = [], services = [], 
   if (typeof topic !== 'string' || !intentKey(topic) || !Array.isArray(businesses)) return { ok: false, reason: 'missing-topic-or-businesses' };
   if (array(posts).some((post) => intentKey(post?.title ?? '') === intentKey(topic) || intentKey(post?.slug ?? '') === intentKey(topic))) return { ok: false, reason: 'duplicate-topic' };
   const premises = operationalPremisesIn(topic);
+  const facets = directoryTopicPremises(topic);
   const parking = parkingPremiseIn(topic);
   const words = tokens(topic);
   const selectedSlugs = new Set();
   const candidates = businesses.filter((record) => record && typeof record.slug === 'string' && typeof record.name === 'string')
+    .filter((record) => record.live !== false && record.unpublished !== true && (record.liveRev ?? record.live_rev ?? 1) > 0)
+    .filter((record) => facets.every((facet) => facet.pattern.test(directoryFactText(record)) && (!facet.category || facet.category.test(record.category ?? ''))))
     .filter((record) => premises.every((premise) => recordSupportsPremise(record, premise)) && premiseRows(record, premises).length === premises.length)
     .map((record) => {
       const haystack = tokens([record.name, record.category, record.subcategory, ...array(record.tags), record.description].join(' '));
@@ -126,6 +130,7 @@ export function verifySourcePack(pack, { businesses, posts = [], services = [], 
   if (!same(pack?.internal?.directorySlugs, [...seen].sort()) || !same(pack?.internal?.postSlugs, slugs(posts)) || !same(pack?.internal?.serviceSlugs, slugs(services)) || !same(pack?.internal?.topicSlugs, slugs(topics))) errors.push('stale-internal-inventory');
   if (array(pack?.internal?.images).some((image) => !image.startsWith('/images/blog/') || !image.endsWith('.jpg'))) errors.push('invalid-image-inventory');
   for (const premise of operationalPremisesIn(pack?.topic)) if (!array(pack?.sources).every((source) => recordSupportsPremise(bySlug.get(source.id), premise))) errors.push(`unsupported-premise:${premise.id}`);
+  for (const facet of directoryTopicPremises(pack?.topic)) if (!array(pack?.sources).every((source) => facet.pattern.test(directoryFactText(bySlug.get(source.id))))) errors.push('unsupported-directory-facet');
   if (pack?.reserve && array(pack?.sources).reduce((total, source) => total + array(source.claims).length, 0) < 6) errors.push('reserve-fact-floor');
   if (pack && canonicalJson(pack).length > SOURCE_PACK_SCHEMA.maxSerializedCharacters) errors.push('source-pack-size-limit');
   return { ok: errors.length === 0, errors };

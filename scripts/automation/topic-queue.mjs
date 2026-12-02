@@ -28,10 +28,12 @@ import {
 } from './recovery.mjs';
 import { writeOutput } from './github.mjs';
 import { KIND_POLICIES } from './constants.mjs';
+import { buildSourcePack } from './blog-source-pack.mjs';
 
 export const MAX_QUEUE_ATTEMPTS = RECOVERY_MAX_QUEUE_ATTEMPTS;
 export const ABANDONMENT_EXPIRY_DAYS = ABANDON_EXPIRY_DAYS;
 export const TOPIC_QUEUE_VERSION = 1;
+export const SUPPLY = Object.freeze({ target: 16, lowWater: 8, maxQueueBytes: 8 * 1024 * 1024, maxRows: 10000 });
 
 const HOUR_MS = 60 * 60 * 1000;
 const ABANDON_REASON = `every bounded candidate failed (${MAX_CANDIDATE_REGENERATIONS}/${MAX_CANDIDATE_REGENERATIONS} regenerations); escalating once to a human`;
@@ -78,6 +80,7 @@ export function queuePath() {
 }
 
 export function loadTopicQueue(filePath = queuePath()) {
+  if (fs.existsSync(filePath) && fs.statSync(filePath).size > SUPPLY.maxQueueBytes) throw new Error('topic queue census unavailable: queue byte limit');
   try {
     if (!fs.existsSync(filePath)) return emptyQueue();
     const value = JSON.parse(fs.readFileSync(filePath, 'utf8'));
@@ -458,6 +461,9 @@ export function checkTopicGroundability({ title, kind, businesses = [], livePost
     || /\bliberty village\s*,?\s*toronto\b/i.test(editorialTitle)
     || /\btoronto\s+liberty village\b/i.test(editorialTitle)) return reject('malformed geo suffix');
   if (OUTSIDE_PLACES.test(editorialTitle)) return reject('outside Liberty Village');
+  // Directory facts cannot establish an event's occurrence or date. Those
+  // premises belong to the official-evidence news path, never this blog lane.
+  if (/\b(?:events?|festivals?|concerts?|parades?|fireworks|christmas market)\b/i.test(editorialTitle)) return reject('unsupported event premise');
   if (/\b(?:login|log in|hours|menu|phone|telephone|contact)\b/i.test(editorialTitle)
     && (businesses ?? []).some((record) => liveBusiness(record) && editorialTitle.toLowerCase().includes(String(record.name ?? '').toLowerCase()))) return reject('branded navigation');
   if (existingIntentPage(editorialTitle, primaryIntentPages({ publishedPosts: livePosts, services, guides, redirects }))) return reject('duplicate intent');
@@ -475,6 +481,34 @@ export function checkTopicGroundability({ title, kind, businesses = [], livePost
     }).map(businessId))].sort();
   if (supportingRecordIds.length < 2) return reject('unsupported operational premise');
   return { ok: true, reason: 'groundable', fingerprint, editorialTitle, supportingRecordIds };
+}
+
+// Rationale is the existing persisted metadata seam (also used by growth).
+// Re-evaluate facts on every admission/use; never persist a source pack here.
+export function topicSupplyMetadata(entry) {
+  return growthHints(entry).supply ?? {};
+}
+
+export function evaluateTopicEligibility(entry, { businesses = [], publishedPosts = [], services = [], guides = [], redirects = [], consumedFingerprints = [], now = new Date() } = {}) {
+  if (topicSupplyMetadata(entry).retired) return { ok: false, reason: 'retired intent' };
+  const window = topicSupplyMetadata(entry).window;
+  if (window) {
+    const day = new Date(now).toISOString().slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(window.from ?? '') || !/^\d{4}-\d{2}-\d{2}$/.test(window.through ?? '') || window.from > window.through) return { ok: false, reason: 'invalid seasonal window' };
+    if (day < window.from || day > window.through) return { ok: false, reason: 'outside seasonal window' };
+  }
+  const ground = checkTopicGroundability({ title: entry?.title, kind: entry?.kind, businesses, livePosts: publishedPosts, services, guides, redirects, consumedFingerprints });
+  if (!ground.ok) return ground;
+  const built = buildSourcePack({ topic: ground.editorialTitle, businesses: businesses.filter(liveBusiness), posts: publishedPosts, services, topics: guides, now });
+  return built.ok ? { ...ground, pack: built.pack, seasonal: Boolean(window) } : { ...ground, ok: false, reason: built.reason };
+}
+
+export function topicSupplyHealth(normal, { complete = true } = {}) {
+  const saturated = normal >= SUPPLY.target;
+  return { normal, complete, saturated, normalLabel: saturated ? '≥16' : complete ? String(normal) : 'unavailable',
+    weeksLabel: saturated ? '≥8' : complete ? String(normal / 2) : 'unavailable',
+    targetMet: saturated, low: complete ? normal < SUPPLY.lowWater : null,
+    shortfall: complete ? Math.max(0, SUPPLY.target - normal) : null };
 }
 
 export function reserveGuideEligibility({ businesses = [] } = {}) {
