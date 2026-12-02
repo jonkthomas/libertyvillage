@@ -1327,7 +1327,7 @@ function attemptBlogIntent(run, slotNumber, token, candidate, snapshot, existing
   catch (error) {
     if (error?.message === 'blog generated no post') {
       const result = fail('no-post', error.validationCodes);
-      if (error.groundedRefusal && !candidate.reserve && !existing && !evidence) return { ...result, refusal: { candidate, snapshot, key, reason: error.groundedRefusal } };
+      if (error.groundedRefusal && !run.prepareOnly && !candidate.reserve && !existing && !evidence) return { ...result, refusal: { candidate, snapshot, key, reason: error.groundedRefusal } };
       return result;
     }
     fail('generator-error');
@@ -1530,7 +1530,7 @@ function continueEvidence(run, evidence, allowSource) {
 }
 
 function handleEvidenceRefusal(run, refusal) {
-  if (run.evidencePassUsed || run.call('count').contentCount >= CADENCE.contentGoal) return { state: 'closed' };
+  if (run.prepareOnly || run.evidencePassUsed || run.call('count').contentCount >= CADENCE.contentGoal) return { state: 'closed' };
   run.evidencePassUsed = true;
   const { candidate, snapshot, key } = refusal;
   if (!run.deps.modules.verifySourcePack(candidate.pack, { businesses: snapshot.businesses, posts: snapshot.posts,

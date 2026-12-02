@@ -45,6 +45,7 @@ async function stack(t) {
     return { code: result.status, stdout: result.stdout, stderr: result.stderr, ...(cliFailure ? { cliFailure } : {}) };
   };
   x.cli = (args) => JSON.parse(cli([...args, '--target', 'test']).stdout);
+  x.siteState = async () => { worker.postMessage({ type: 'state' }); return (await once(worker, 'message'))[0]; };
   x.deps = { repo, stateRoot: repo, modules, now: () => x.now, cli, alertsEnabled: false, log: (event, detail) => x.log.push({ event, ...detail }),
     exportSnapshot: () => { x.cli(['export', '--root', repo]); return { businesses: read('businesses'), posts: read('posts'), services: read('services'), topics: read('topics'), queue: read('topic-queue'), snapshotId: 'fixture' }; },
     generate: (title, schedule) => {
@@ -95,6 +96,44 @@ test('real runner: Mon/Tue prepare remains private, Wed/Sun release original rev
   assert.throws(() => x.run(true), /cadence content deficit/);
   assert.equal(x.cli(['cadence','unresolved','--lane','content']).length, 0, 'consumed prior week never becomes a held backlog');
 });
+
+for (const refusal of ['unsupported-grounding', 'insufficient-sources']) {
+  test(`prepare-only ${refusal} closes its attempt without evidence discovery or public effects`, { skip }, async (t) => {
+    const x = await stack(t);
+    const live = await readLive(x.db);
+    await publishDirect(x.db, { idempotencyKey: 'single-category-sources', items: live.datasets.businesses.records.map(b => ({
+      dataset: 'businesses', key: b.slug, expectedLiveRev: live.datasets.businesses.entries[b.slug].rev, payload: { ...b, category: 'restaurants' },
+    })) });
+    const before = await readLive(x.db);
+    const beforeSite = await x.siteState();
+    const generate = x.deps.generate;
+    const schedules = [], discoveries = [], refills = [];
+    x.deps.generate = (title, schedule) => {
+      schedules.push(schedule);
+      if (schedules.length === 1) throw Object.assign(new Error('blog generated no post'), { groundedRefusal: refusal });
+      return generate(title, schedule);
+    };
+    x.deps.discoverEvidence = (...args) => { discoveries.push(args); return { state: 'pending' }; };
+    x.deps.replenish = (...args) => { refills.push(args); };
+    let error;
+    try { x.run(true); } catch (caught) { error = caught; }
+    assert.equal(discoveries.length, 0, 'prepare-only must never call the public evidence path');
+    assert.equal(refills.length, 0, 'prepare-only must never source a refill');
+    if (error) assert.match(error.message, /cadence content deficit/);
+    assert.equal((await readLive(x.db)).snapshot_id, before.snapshot_id);
+    assert.deepEqual(await x.siteState(), beforeSite, 'no deploy hook or notification effects');
+    assert.equal(x.calls.some(c => c[0] === 'cadence' && c[1].startsWith('evidence-')), false);
+    assert.equal(x.calls.some(c => ['submit', 'gate', 'release', 'deploy'].includes(c[0])), false);
+    assert.equal((await x.db.query('select count(*)::int as n from content.cadence_evidence_retries')).rows[0].n, 0);
+    const attempts = x.cli(['cadence', 'status', '--week-start', WEEK]).attempts;
+    assert.equal(attempts[0].outcome, 'failed-before-submit');
+    assert.equal(attempts[0].submission_id, null);
+    for (const schedule of schedules) {
+      assert.ok([1, 2].includes(schedule.slotNumber));
+      assert.equal(schedule.releaseAt, new Date(Date.parse(`${WEEK}T11:00:00Z`) + (schedule.slotNumber === 1 ? 2 : 6) * 86400000).toISOString());
+    }
+  });
+}
 
 for (const phase of ['held:inserted','recordRound:go','held:prepared','publishSubmission']) {
   test(`real runner resumes ${phase} fault using the original held attempt`, { skip }, async (t) => {
