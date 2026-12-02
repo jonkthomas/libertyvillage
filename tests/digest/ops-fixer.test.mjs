@@ -25,6 +25,18 @@ const failed = (job, error, { at = '2026-10-26T11:00:00.000Z', target = 'product
 });
 const pass = (overrides = {}) => planPass({ runs: [], history: [], now: NOW, enabledJobs: ALL_JOBS, ...overrides });
 
+test('DB connect timeout keeps the transient rerun action and its daily/weekly caps', () => {
+  const code = 'cli-db-connect-timeout';
+  assert.deepEqual(classify(code, 'weekly-blog'), { decision: 'act', action: 'rerun-job', budget: { perDay: 1, perWeek: 3 } });
+  const run = failed('weekly-blog', code);
+  assert.equal(pass({ runs: [run] }).act.action, 'rerun-job');
+  const prior = (at, id) => ({ at, run: `${id}.jsonl`, decision: 'acted', code, job: 'weekly-blog', unitJob: 'weekly-blog' });
+  assert.equal(pass({ runs: [run], history: [prior('2026-10-26T02:00:00.000Z', 'today')] }).act, null);
+  const history = ['2026-10-21', '2026-10-23', '2026-10-24'].map((day, i) => prior(`${day}T02:00:00.000Z`, i));
+  const spent = pass({ runs: [run], history });
+  assert.equal(spent.act, null); assert.equal(spent.records[0].decision, 'budget-exhausted');
+});
+
 test('every whitelisted code maps to its allowlisted action and the unit its timer starts', () => {
   const units = { 'rerun-job': 'weekly-blog', 'next-topic': 'weekly-blog', 'retry-deploy': 'deploy-retry' };
   for (const [code, entry] of Object.entries(ALLOWLIST)) {

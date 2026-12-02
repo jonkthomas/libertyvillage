@@ -1,7 +1,12 @@
 // Models run through OpenRouter (scripts/lib/agent-sdk-openrouter.mjs), selected
-// from the live catalog 2026-11-15: gate = mid-price reasoning model (strict
+// from the live catalog 2026-12-02: gate = mid-price reasoning model (strict
 // evidence verdicts), fixer/writer = low-cost open writer with tool use.
-export const GATE_MODEL = 'moonshotai/kimi-k2-thinking';
+// kimi-k2-thinking was withdrawn from OpenRouter (Nov 29 failure class); the
+// ordered GATE_MODEL_FALLBACKS are comparable structured-output reasoning
+// models from different vendors so one withdrawal cannot stall publication.
+export const GATE_MODEL = 'moonshotai/kimi-k3.1-pro';
+export const GATE_MODEL_FALLBACKS = Object.freeze(['qwen/qwen3.8-max-0902', 'deepseek/deepseek-v4-pro-0813']);
+export const GATE_MODELS = Object.freeze([GATE_MODEL, ...GATE_MODEL_FALLBACKS]);
 export const FIXER_MODEL = 'z-ai/glm-5.3-flash';
 export const SCORE_THRESHOLD = 8;
 export const MAX_REPAIRS = 3;

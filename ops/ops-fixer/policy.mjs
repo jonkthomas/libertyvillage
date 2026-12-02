@@ -30,6 +30,7 @@ const REBUILD = { action: 'retry-deploy', perDay: 2, perWeek: 4 };
 export const ALLOWLIST = Object.freeze({
   // Temporary infrastructure trouble: run the same job again.
   'cli-network': TRANSIENT,
+  'cli-db-connect-timeout': TRANSIENT,
   'cli-server': TRANSIENT,
   'cli-timeout': TRANSIENT,
   'cli-conflict': TRANSIENT,

@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { JOBS, acceptGeneratedOutput, alertFailure, assertTarget, childEnv, changedPaths, classifyCliFailure, command, copyGenerated, copyScratchTree, failureReason, generatedPathsForTransfer, hasOneNewBlogPost, allowedGeneratedPath, seoCodeSuggestionPath, readScratchHead, slotKey, sourceEnv, trustedEnv, generatorEnv } from '../../ops/exedev-runner/runner.mjs';
+import { JOBS, acceptGeneratedOutput, alertFailure, alertText, assertTarget, childEnv, changedPaths, classifyCliFailure, command, copyGenerated, copyScratchTree, failureReason, gateDiagnostic, generatedPathsForTransfer, hasOneNewBlogPost, allowedGeneratedPath, seoCodeSuggestionPath, readScratchHead, slotKey, sourceEnv, trustedEnv, generatorEnv } from '../../ops/exedev-runner/runner.mjs';
+import { GATE_MODEL, GATE_MODEL_FALLBACKS } from '../../scripts/automation/constants.mjs';
 
 const dirname = path.dirname(fileURLToPath(import.meta.url));
 const owned = path.resolve(dirname, '../../ops/exedev-runner');
@@ -207,7 +208,8 @@ test('weekly blog requires one new post relative to exported DB, not Git HEAD dr
 
 test('trusted CLI errors preserve safe classes and guidance without raw candidate text', (t) => {
   const args = ['scripts/content/cli.mjs', 'lookup'];
-  assert.deepEqual(classifyCliFailure('node', args, { status: 2, stdout: JSON.stringify({ error: 'ConflictError', conflicts: [{ key: 'private-slug' }] }) }), { reason: 'cli-conflict', action: 'reload-snapshot', exit: 2 });
+  assert.deepEqual(classifyCliFailure('node', args, { status: 2, stdout: JSON.stringify({ error: 'ConflictError', conflicts: [{ key: 'private-slug' }] }) }),
+    { reason: 'cli-conflict', action: 'reload-snapshot', operation: 'lookup', errorCode: 'ConflictError', errorEnvelope: { error: 'ConflictError' }, exit: 2 });
   assert.equal(classifyCliFailure('node', args, { status: 2, stdout: JSON.stringify({ error: 'ValidationError', message: 'private candidate content' }) }).reason, 'cli-validation');
   assert.equal(classifyCliFailure('node', args, { status: 1, stdout: JSON.stringify({ error: 'Error', message: 'HTTP 503 unavailable' }) }).reason, 'cli-server');
   assert.equal(classifyCliFailure('node', args, { status: 1, stdout: JSON.stringify({ error: 'Error', message: 'fetch failed' }) }).reason, 'cli-network');
@@ -219,7 +221,7 @@ test('trusted CLI errors preserve safe classes and guidance without raw candidat
     ['42501', 'cli-permission', 'check-database-role'],
   ]) {
     assert.deepEqual(classifyCliFailure('node', args, { status: 1, stdout: JSON.stringify({ error: code, message: 'postgres://secret@host/db select private' }) }),
-      { reason, action, exit: 1 });
+      { reason, action, operation: 'lookup', errorCode: code, errorEnvelope: { error: code, message: '[url] select private' }, exit: 1 });
   }
   assert.equal(classifyCliFailure('node', args, { status: 1, stdout: JSON.stringify({ error: 'Error', message: 'private'.repeat(3000) }) }).reason, 'cli-operation');
   assert.equal(classifyCliFailure('git', args, { status: 1, stdout: '{}' }), null);
@@ -236,6 +238,25 @@ test('trusted CLI errors preserve safe classes and guidance without raw candidat
   assert.doesNotMatch(JSON.stringify(error), /private candidate|private-slug/);
 });
 
+test('a withdrawn gate model maps to its own failure class with a bounded redacted excerpt', () => {
+  const args = ['scripts/content/cli.mjs', 'gate'];
+  const failure = classifyCliFailure('node', args, {
+    status: 1,
+    stdout: JSON.stringify({ error: 'GateModelUnavailable', message: 'gate-model-unavailable: every configured gate model failed; last: API Error: 400 moonshotai/x is not a valid model ID' }),
+    stderr: 'node: noise\napi error 400',
+  });
+  assert.equal(failure.reason, 'gate-model-unavailable');
+  assert.equal(failure.action, 'inspect-gate-model');
+  assert.equal(failure.exit, 1);
+  assert.match(failure.excerpt, /not a valid model/);
+  assert.match(failure.excerpt, /api error 400/);
+  assert.ok(failure.excerpt.length <= 500);
+  // Stdout of foreign error classes is never excerpted (it can carry candidate text).
+  const generic = classifyCliFailure('node', args, { status: 1, stdout: JSON.stringify({ error: 'Error', message: 'private candidate text' }), stderr: '' });
+  assert.equal(generic.reason, 'cli-operation');
+  assert.equal(generic.excerpt, undefined);
+});
+
 test('news preflight and artifact handoff are ordered before submit', () => {
   const runner = read('runner.mjs');
   const preflight = runner.indexOf("'--state', 'open,gating'");
@@ -243,7 +264,7 @@ test('news preflight and artifact handoff are ordered before submit', () => {
   const drafting = runner.indexOf("source('scripts/news-pilot/run.mjs'", preflight);
   assert.ok(preflight > 0 && drafting > preflight);
   assert.match(runner, /published\.published !== 1/);
-  assert.match(runner, /submitAndGate\(job, target, slot, log, \['--news-out', publish\]\)/);
+  assert.match(runner, /submitAndGate\(job, target, slot, log, \['--news-out', publish\], null, notifications\)/);
   assert.match(runner, /if \(request\.dryRun\) return \{ dryRun: true \}/);
 });
 
@@ -252,6 +273,35 @@ test('installer keeps the unaccepted SEO writer disabled without toggling other 
   assert.match(install, /systemctl daemon-reload[\s\S]*systemctl disable --now lv-runner-seo-improvements\.timer/);
   assert.doesNotMatch(install, /systemctl enable/);
   assert.match(install, /other timer states unchanged/);
+});
+
+test('gate log records the judging model on success and flags a fallback-approved publish', () => {
+  const receipt = { submissionId: 7, state: 'published', decision: 'go', overall: 8.5, repairs: 1,
+    model: GATE_MODEL_FALLBACKS[0], judgedByFallback: true, published: 1, deploy: null, smoke: null, notified: null };
+  assert.deepEqual(gateDiagnostic({ code: 0, stdout: JSON.stringify(receipt) }),
+    { decision: 'go', model: GATE_MODEL_FALLBACKS[0], judgedByFallback: true });
+  // A primary-judged publish logs the model without the fallback flag.
+  const primary = { ...receipt, model: GATE_MODEL };
+  delete primary.judgedByFallback;
+  assert.deepEqual(gateDiagnostic({ code: 0, stdout: JSON.stringify(primary) }),
+    { decision: 'go', model: GATE_MODEL });
+  // Oversized or unparsable success stdout still degrades to no diagnostic.
+  assert.deepEqual(gateDiagnostic({ code: 0, stdout: 'not json' }), {});
+});
+
+test('a fallback-judged publish alerts through the runner webhook path with a short line', async () => {
+  // Success-path alert: the generic "did not finish" text must never be used.
+  const line = alertText({ job: 'weekly-blog', target: 'staging', slot: '202612020917-abcd1234', fallbackJudge: GATE_MODEL_FALLBACKS[1] });
+  assert.match(line, /published via fallback judge deepseek\/deepseek-v4-pro-0813\./);
+  assert.doesNotMatch(line, /did not finish/);
+  let body;
+  const sent = await alertFailure({ webhook: 'https://slack.example/secret', job: 'weekly-blog', target: 'staging',
+    slot: '202612020917-abcd1234', fallbackJudge: GATE_MODEL_FALLBACKS[1] }, async (_url, init) => { body = JSON.parse(init.body); return { ok: true }; });
+  assert.equal(sent, true);
+  assert.match(body.text, /published via fallback judge deepseek\/deepseek-v4-pro-0813\./);
+  assert.match(body.text, /Why it matters: The primary gate model was unavailable/);
+  assert.doesNotMatch(body.text, /did not finish|slack\.example/);
+  assert.equal(await alertFailure({ webhook: null, job: 'weekly-blog', target: 'staging', slot: 'x', fallbackJudge: GATE_MODEL_FALLBACKS[1] }), false);
 });
 
 test('failure alert contains only a non-secret run reference and reports delivery failure', async () => {

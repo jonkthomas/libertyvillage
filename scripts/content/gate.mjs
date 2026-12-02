@@ -365,6 +365,7 @@ async function drive({ db, id, token, actor, script, env, deps, checkout, rt }) 
     return {
       submissionId: id, state: submission.state, decision: submission.decision,
       overall: last?.overall == null ? null : Number(last.overall), repairs: submission.repairs,
+      model: typeof last?.verdict?.model === 'string' ? last.verdict.model : null,
       message: [
         ...(Array.isArray(last?.lint?.errors) ? last.lint.errors : []),
         ...(Array.isArray(last?.verdict?.findings) ? last.verdict.findings.filter((finding) => BLOCKING_SEVERITIES.includes(finding.severity)).map((finding) => finding.note) : []),
@@ -533,6 +534,10 @@ async function publishTail({ db, id, token, actor, env, deps }) {
     result: {
       submissionId: id, state: refreshed.submission.state, decision: refreshed.submission.decision,
       overall: last?.overall == null ? null : Number(last.overall), repairs: refreshed.submission.repairs,
+      // Success receipts record who judged, exactly like closed() does; D4: a
+      // fallback-approved publish is visible in the receipt (model != GATE_MODEL).
+      model: typeof last?.verdict?.model === 'string' ? last.verdict.model : null,
+      ...(typeof last?.verdict?.model === 'string' && last.verdict.model !== GATE_MODEL ? { judgedByFallback: true } : {}),
       liveSeq: refreshed.submission.live_seq == null ? null : Number(refreshed.submission.live_seq), published,
       deploy: propagation.deploy, smoke: propagation.smoke, notified: propagation.notified,
       ...(propagation.compensation ? { compensation: propagation.compensation } : {}),

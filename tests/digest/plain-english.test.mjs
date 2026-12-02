@@ -38,7 +38,7 @@ test('every known code maps to a plain cause, impact and action', () => {
 });
 
 test('every runner failure class and CLI failure reason has a plain explanation', () => {
-  const cli = ['cli-claim', 'cli-conflict', 'cli-database', 'cli-database-target', 'cli-network', 'cli-operation', 'cli-permission',
+  const cli = ['cli-claim', 'cli-conflict', 'cli-database', 'cli-database-target', 'cli-db-connect-timeout', 'cli-network', 'cli-operation', 'cli-permission',
     'cli-schema', 'cli-server', 'cli-state', 'cli-target', 'cli-timeout', 'cli-validation', 'invalid-json', 'operational-error'];
   const gate = ['lint', 'validation', 'not-converging', 'unrepairable', 'exhausted', 'block', 'conflict', 'error', 'smoke-failed', 'timeout', 'state-error'];
   for (const code of [...SAFE_FAILURES, ...cli, ...gate]) assert.equal(explain(code).known, true, `no plain-English entry for "${code}"`);
@@ -86,7 +86,7 @@ async function allMessages() {
     digest: slackMessage(realShaped()),
   };
   const slot = '20261023044740-1b9e355b';
-  for (const reason of ['cadence content deficit', 'backfill publication incomplete', 'gate blocked or rejected', 'operational-error', 'cli-operation', 'something-new-xyz']) {
+  for (const reason of ['cadence content deficit', 'backfill publication incomplete', 'gate blocked or rejected', 'operational-error', 'cli-operation', 'cli-db-connect-timeout', 'something-new-xyz']) {
     await alertFailure({ webhook: 'https://hooks.example/x', job: 'weekly-blog', target: 'production', slot, reason },
       async (_url, init) => { out[`runner ${reason}`] = JSON.parse(init.body).text; return { ok: true }; });
   }

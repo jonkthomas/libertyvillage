@@ -1,11 +1,12 @@
 import { isRecordFile, readRecordFile } from './record-repair.mjs';
+import { isTopicRetirementUpdate } from '../lib/topic-retirement.mjs';
 import {
   ALLOW_RECORD_DELETION_LABEL,
   ALL_SEVERITIES,
   BLOCKING_SEVERITIES,
   FORBIDDEN_PATH_PREFIXES,
   FORBIDDEN_PATHS,
-  GATE_MODEL,
+  GATE_MODELS,
   KIND_POLICIES,
   MAX_HEALS,
   MAX_REPAIRS,
@@ -159,6 +160,8 @@ export function validateDestructiveDiff({ kind, files, sources, labels } = {}) {
   };
 }
 
+// Preserve the base prefix; the sole existing-row exception is the same
+// retirement metadata shape accepted by the content policy.
 export function validateTopicQueueAppendOnly({ baseText, headText } = {}) {
   const errors = [];
   let base;
@@ -176,7 +179,8 @@ export function validateTopicQueueAppendOnly({ baseText, headText } = {}) {
   if (errors.length) return { ok: false, errors };
   if (head.topics.length < base.topics.length) errors.push('topic queue head drops base entries');
   for (let index = 0; index < base.topics.length && index < head.topics.length; index += 1) {
-    if (JSON.stringify(head.topics[index]) !== JSON.stringify(base.topics[index])) {
+    if (JSON.stringify(head.topics[index]) !== JSON.stringify(base.topics[index])
+      && !isTopicRetirementUpdate(base.topics[index], head.topics[index])) {
       errors.push(`topic queue base entry ${index} was changed or reordered`);
     }
   }
@@ -258,7 +262,7 @@ export function validatePullRequest({ repository, kind, expectedSha, pr, files, 
   if (sources) errors.push(...destructive.errors);
   if (kind === 'topic-discovery' && sources) {
     const queueSource = sources['data/topic-queue.json'];
-    if (!queueSource) errors.push('topic-discovery: missing trusted base/head content for append-only validation');
+    if (!queueSource) errors.push('topic-discovery: missing trusted base/head content for queue validation');
     else errors.push(...validateTopicQueueAppendOnly(queueSource).errors);
   }
   let attempt = 0;
@@ -283,7 +287,7 @@ export function evaluateVerdict(raw, expectedSha) {
   const expectedKeys = ['commit_sha', 'findings', 'model', 'overall'];
   if (keys.join(',') !== expectedKeys.sort().join(',')) errors.push('verdict has missing or unexpected top-level fields');
   if (typeof raw.overall !== 'number' || !Number.isFinite(raw.overall) || raw.overall < 0 || raw.overall > 10) errors.push('overall must be a number from 0 to 10');
-  if (raw.model !== GATE_MODEL) errors.push(`model must be ${GATE_MODEL}`);
+  if (!GATE_MODELS.includes(raw.model)) errors.push(`model must be one of ${GATE_MODELS.join(', ')}`);
   if (!isExactSha(raw.commit_sha) || raw.commit_sha !== expectedSha) errors.push('commit_sha must match the reviewed exact SHA');
   if (!Array.isArray(raw.findings)) errors.push('findings must be an array');
   else {

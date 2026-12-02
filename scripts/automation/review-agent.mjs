@@ -4,7 +4,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { applyOpenRouterSdkEnv, assertOpenRouterSdkEnv, writerBudget } from '../lib/agent-sdk-openrouter.mjs';
-import { BLOCKING_SEVERITIES, FIXER_MODEL, GATE_MODEL, SCORE_THRESHOLD } from './constants.mjs';
+import { listedOpenRouterModels, OPENROUTER_MODELS_URL } from '../lib/openrouter-models.mjs';
+import { BLOCKING_SEVERITIES, FIXER_MODEL, GATE_MODEL, GATE_MODELS, SCORE_THRESHOLD } from './constants.mjs';
 import { github, mergeBaseSha, paged, writeOutput } from './github.mjs';
 import {
   applyRecordRepairPlan, buildRecordRepairPlan, describeRepairContract, diffRecordsBySlug,
@@ -38,7 +39,7 @@ export const VERDICT_SCHEMA = {
         path: { type: 'string', minLength: 1 }, note: { type: 'string', minLength: 1 },
       },
     } },
-    model: { type: 'string', const: GATE_MODEL },
+    model: { type: 'string', enum: [...GATE_MODELS] },
     commit_sha: { type: 'string', pattern: '^[0-9a-f]{40}$' },
   },
 };
@@ -108,9 +109,9 @@ export const LENSES = {
     'CODE lens: JSON shape, slugs, categories, images, and required fields must match surrounding data.',
   ],
   'topic-discovery': [
-    'QUEUE lens: this must be an append-only data/topic-queue.json change; preserve every base entry byte-for-byte, reject duplicate keys/topics, and require the existing queue schema.',
+    'QUEUE lens: require the existing data/topic-queue.json schema and preserve every base entry byte-for-byte, except a retirement update that only adds supply.retired {at, reason} inside the rationale Growth hints JSON. The at timestamp must be valid and reason must be duplicate or consumed, verified by the trusted content policy. All other row fields, rationale text and metadata must remain unchanged; reject every other change to existing entries, including deletion or alteration/removal of an existing retirement. Reject duplicate keys and duplicate newly appended active topics; retained retired rows are not new candidates.',
     'RELEVANCE lens: every appended topic must have clear Liberty Village, Toronto local intent and a credible source/rationale; reject geographically confused People Also Ask contamination such as Liberty Township or unrelated places named Liberty.',
-    'QUALITY lens: titles must be specific, useful candidate topics rather than spam, near-duplicates, malformed queries, or unsupported claims; branchPrefix and kind must route to an existing blog or SEO lane.',
+    'QUALITY lens: assess newly appended active topics; their titles must be specific, useful candidates rather than spam, near-duplicates, malformed queries, or unsupported claims; branchPrefix and kind must route to an existing blog or SEO lane. Do not reject a preserved retired row for the duplicate/consumed intent its retirement records.',
   ],
   promotion: [
     'DATA lens: cumulative consistency across every changed record in the complete staging range.',
@@ -290,8 +291,84 @@ async function runStructured({ model, prompt, schema, budget }) {
   } });
   let result = null;
   for await (const message of conversation) if (message.type === 'result') result = message;
-  if (!result || result.subtype !== 'success' || !result.structured_output) throw new Error(`agent failed closed: ${result?.subtype || 'missing result'}`);
+  if (!result || result.subtype !== 'success' || !result.structured_output) {
+    // Nov 29 class: carry the SDK error text (and the final text when a bad
+    // model came back as a bare result) so a withdrawn gate model is
+    // diagnosable from the CLI envelope and runner outcome, not a bare subtype.
+    const errors = Array.isArray(result?.errors) && result.errors.length ? String(result.errors.join(' | ')).slice(0, 400) : '';
+    const text = !result?.structured_output && typeof result?.result === 'string' ? result.result.slice(0, 400) : '';
+    throw Object.assign(
+      new Error(`agent failed closed: ${[result?.subtype || 'missing result', errors, text].filter(Boolean).join(': ')}`),
+      // D1: `errors` is SDK/transport text; the message may quote the model's
+      // own output (`result.result`), which untrusted review content can shape.
+      // The model-availability classifier consults sdkErrors only, never the
+      // message, so prose cannot fabricate a fallback fallthrough.
+      { sdkErrors: errors },
+    );
+  }
   return result.structured_output;
+}
+
+// Model-unavailability is the only retriable-with-fallback condition: an HTTP
+// 400/404 naming the model (withdrawn id, no endpoints). A real verdict, schema
+// violation or any other error never falls through to another model.
+const MODEL_UNAVAILABLE = /not a valid model|no endpoints|model_not_found|no such model|model not found/i;
+export function isModelUnavailableError(error) {
+  // D1: unavailability is classified ONLY from SDK/transport error text. A
+  // fail-closed error carries the SDK's own error string in `sdkErrors` and may
+  // also quote untrusted assistant prose in its message — test only sdkErrors
+  // there. Errors thrown by the transport itself (an OpenRouter HTTP 400/404)
+  // carry no sdkErrors, so their provider message remains the source.
+  if (typeof error?.sdkErrors === 'string') return MODEL_UNAVAILABLE.test(error.sdkErrors);
+  return MODEL_UNAVAILABLE.test(String(error?.message ?? ''));
+}
+
+// Credit-free catalog preflight: warn (and skip) a withdrawn primary before any
+// paid call, and fail with a dedicated code when no configured model is listed.
+// Catalog transport failures fail open; the runtime fallback still guards.
+async function gateModelOrder() {
+  let listed;
+  try { listed = await listedOpenRouterModels(); } catch { return [...GATE_MODELS]; }
+  const missing = GATE_MODELS.filter((id) => !listed.has(id));
+  if (missing.length === GATE_MODELS.length) {
+    throw Object.assign(
+      new Error(`gate-model-unavailable: none of the configured gate models (${GATE_MODELS.join(', ')}) are listed in the OpenRouter model catalog; update GATE_MODEL/GATE_MODEL_FALLBACKS in scripts/automation/constants.mjs`),
+      { code: 'GateModelUnavailable' },
+    );
+  }
+  if (missing.length) {
+    console.error(`gate model preflight: ${missing.join(', ')} missing from the OpenRouter model catalog (${OPENROUTER_MODELS_URL}); judging with ${GATE_MODELS.find((id) => listed.has(id))} this run; configured gate models: ${GATE_MODELS.join(', ')}`);
+  }
+  return GATE_MODELS.filter((id) => listed.has(id));
+}
+
+// Gate verdict call: primary first, then ordered fallbacks, retrying ONLY on a
+// model-unavailability error. The verdict's model field records who judged.
+export async function runGate({ prompt, schema, budget = 4 }) { // Claude-equivalent cap: every configured model is cheaper than $5/$25 per M tokens
+  const order = await gateModelOrder();
+  let lastError;
+  for (const model of order) {
+    const modelPrompt = model === GATE_MODEL ? prompt : prompt.split(GATE_MODEL).join(model);
+    try {
+      const raw = await runStructured({ model, prompt: modelPrompt, schema, budget });
+      // D3: model is trusted provenance, not LLM self-report. The verdict records
+      // the id this code actually called; a judge that misreports itself is
+      // ignored (logged), never recorded.
+      if (raw && typeof raw === 'object' && 'model' in raw) {
+        if (raw.model !== model) console.error(`gate verdict model self-report mismatch: verdict said ${JSON.stringify(raw.model ?? null)}; recording actual judge ${model}`);
+        raw.model = model;
+      }
+      if (model !== GATE_MODEL) console.error(`gate model fallback: ${GATE_MODEL} was unavailable; judged by ${model}`);
+      return raw;
+    } catch (error) {
+      if (!isModelUnavailableError(error)) throw error;
+      lastError = error;
+    }
+  }
+  throw Object.assign(
+    new Error(`gate-model-unavailable: every configured gate model (${GATE_MODELS.join(', ')}) failed with a model-unavailable error; last: ${String(lastError?.message ?? '').slice(0, 300)}`),
+    { code: 'GateModelUnavailable' },
+  );
 }
 
 function checkDiff(diff) {
@@ -329,7 +406,7 @@ async function review(options) {
     ...(inventory ? inventoryPromptBlock(inventory) : []),
     '<<<UNTRUSTED_DIFF_DATA>>>', diff, '<<<END_UNTRUSTED_DIFF_DATA>>>',
   ].join('\n');
-  const raw = await runStructured({ model: GATE_MODEL, prompt, schema: VERDICT_SCHEMA, budget: 4 }); // opus-era cap: fallback pricing is identical ($5/$25), no scale needed
+  const raw = await runGate({ prompt, schema: VERDICT_SCHEMA, budget: 4 });
   const decision = evaluateVerdict(raw, sha);
   if (!decision.ok) throw new Error(`invalid gate verdict: ${decision.errors.join('; ')}`);
   fs.writeFileSync(out, `${JSON.stringify({
@@ -399,7 +476,7 @@ async function reviewContent(options) {
     '<<<UNTRUSTED_DIFF_DATA>>>', diffText, '<<<END_UNTRUSTED_DIFF_DATA>>>',
     '<<<UNTRUSTED_EVIDENCE_DATA>>>', evidenceText, '<<<END_UNTRUSTED_EVIDENCE_DATA>>>',
   ].join('\n');
-  const raw = await runStructured({ model: GATE_MODEL, prompt, schema: VERDICT_SCHEMA, budget: 4 }); // opus-era cap: fallback pricing is identical ($5/$25), no scale needed
+  const raw = await runGate({ prompt, schema: VERDICT_SCHEMA, budget: 4 });
   const decision = evaluateVerdict(raw, contentSha);
   if (!decision.ok) throw new Error(`invalid gate verdict: ${decision.errors.join('; ')}`);
   fs.writeFileSync(out, `${JSON.stringify(raw, null, 2)}\n`);
@@ -590,7 +667,7 @@ export async function reviewRows({
     '<<<UNTRUSTED_DIFF_DATA>>>', document, '<<<END_UNTRUSTED_DIFF_DATA>>>',
     ...(evidence ? ['<<<UNTRUSTED_EVIDENCE_DATA>>>', evidenceText, '<<<END_UNTRUSTED_EVIDENCE_DATA>>>'] : []),
   ].join('\n');
-  const raw = await runStructured({ model: GATE_MODEL, prompt, schema: VERDICT_SCHEMA, budget: 4 }); // opus-era cap: fallback pricing is identical ($5/$25), no scale needed
+  const raw = await runGate({ prompt, schema: VERDICT_SCHEMA, budget: 4 });
   const decision = evaluateVerdict(raw, contentSha);
   if (!decision.ok) throw new Error(`invalid gate verdict: ${decision.errors.join('; ')}`);
   return raw;

@@ -28,10 +28,14 @@ import {
 } from './recovery.mjs';
 import { writeOutput } from './github.mjs';
 import { KIND_POLICIES } from './constants.mjs';
+import { buildSourcePack, DIRECTORY_FACETS, SEASONAL_PROMPTS, directoryFactText } from './blog-source-pack.mjs';
+import { GROWTH_HINT, growthHints, topicSupplyMetadata, withTopicSupplyMetadata, isTopicRetirementUpdate } from '../lib/topic-retirement.mjs';
+export { growthHints, topicSupplyMetadata, withTopicSupplyMetadata } from '../lib/topic-retirement.mjs';
 
 export const MAX_QUEUE_ATTEMPTS = RECOVERY_MAX_QUEUE_ATTEMPTS;
 export const ABANDONMENT_EXPIRY_DAYS = ABANDON_EXPIRY_DAYS;
 export const TOPIC_QUEUE_VERSION = 1;
+export const SUPPLY = Object.freeze({ target: 16, lowWater: 8, maxQueueBytes: 8 * 1024 * 1024, maxRows: 10000 });
 
 const HOUR_MS = 60 * 60 * 1000;
 const ABANDON_REASON = `every bounded candidate failed (${MAX_CANDIDATE_REGENERATIONS}/${MAX_CANDIDATE_REGENERATIONS} regenerations); escalating once to a human`;
@@ -78,14 +82,15 @@ export function queuePath() {
 }
 
 export function loadTopicQueue(filePath = queuePath()) {
+  if (fs.existsSync(filePath) && fs.statSync(filePath).size > SUPPLY.maxQueueBytes) throw new Error('topic queue census unavailable: queue byte limit');
   try {
     if (!fs.existsSync(filePath)) return emptyQueue();
     const value = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return emptyQueue();
-    const topics = Array.isArray(value.topics) ? value.topics.filter((entry) => entry && typeof entry === 'object') : [];
+    if (!value || typeof value !== 'object' || Array.isArray(value) || !Array.isArray(value.topics)) throw new Error('invalid queue');
+    const topics = value.topics.filter((entry) => entry && typeof entry === 'object');
     return { version: TOPIC_QUEUE_VERSION, topics };
   } catch {
-    return emptyQueue();
+    throw new Error('topic queue census unavailable: unreadable or invalid queue');
   }
 }
 
@@ -341,7 +346,7 @@ function titleFromPath(pathValue) {
 function qualifyLibertyVillageToronto(title) {
   const cleaned = String(title ?? '').trim();
   const qualified = !cleaned || /\btoronto\b/i.test(cleaned) ? cleaned
-    : cleaned.replace(/\bliberty village\b/i, (place) => `${place}, Toronto`);
+    : cleaned.replace(/\bliberty village\b(?!\s*[:;])/i, (place) => `${place}, Toronto`);
   return canonicalizeEmbeddedLocality(qualified);
 }
 
@@ -458,6 +463,9 @@ export function checkTopicGroundability({ title, kind, businesses = [], livePost
     || /\bliberty village\s*,?\s*toronto\b/i.test(editorialTitle)
     || /\btoronto\s+liberty village\b/i.test(editorialTitle)) return reject('malformed geo suffix');
   if (OUTSIDE_PLACES.test(editorialTitle)) return reject('outside Liberty Village');
+  // Directory facts cannot establish an event's occurrence or date. Those
+  // premises belong to the official-evidence news path, never this blog lane.
+  if (/\b(?:events?|festivals?|concerts?|parades?|fireworks|christmas market)\b/i.test(editorialTitle)) return reject('unsupported event premise');
   if (/\b(?:login|log in|hours|menu|phone|telephone|contact)\b/i.test(editorialTitle)
     && (businesses ?? []).some((record) => liveBusiness(record) && editorialTitle.toLowerCase().includes(String(record.name ?? '').toLowerCase()))) return reject('branded navigation');
   if (existingIntentPage(editorialTitle, primaryIntentPages({ publishedPosts: livePosts, services, guides, redirects }))) return reject('duplicate intent');
@@ -465,7 +473,7 @@ export function checkTopicGroundability({ title, kind, businesses = [], livePost
     .filter(Boolean).map(groundingFingerprint));
   if ([...postFingerprints, ...consumedFingerprints].includes(fingerprint)
     || consumedFingerprints.includes(intentFingerprint(cleaned))
-    || consumedFingerprints.some((value) => nearDuplicateKey(value) === nearDuplicateKey(editorialTitle))) return reject('duplicate intent');
+    || consumedFingerprints.some((value) => existingIntentKeys(value).some((key) => existingIntentKeys(editorialTitle).includes(key)))) return reject('duplicate intent');
   const premises = PREMISES.filter((entry) => entry.pattern.test(editorialTitle));
   if (!premises.length) return { ok: true, reason: 'groundable', fingerprint, editorialTitle, supportingRecordIds: [] };
   const supportingRecordIds = [...new Set((businesses ?? []).filter(liveBusiness)
@@ -475,6 +483,45 @@ export function checkTopicGroundability({ title, kind, businesses = [], livePost
     }).map(businessId))].sort();
   if (supportingRecordIds.length < 2) return reject('unsupported operational premise');
   return { ok: true, reason: 'groundable', fingerprint, editorialTitle, supportingRecordIds };
+}
+
+export function topicRetirementReason(entry, { queue = [], businesses = [], publishedPosts = [], services = [], guides = [], redirects = [], consumedFingerprints = [] } = {}) {
+  if (entry?.kind !== 'blog' || topicSupplyMetadata(entry).retired) return null;
+  const check = (extra) => checkTopicGroundability({ title: entry.title, kind: 'blog', ...extra });
+  if (check({ consumedFingerprints }).reason === 'duplicate intent') return 'consumed';
+  if (check({ livePosts: publishedPosts, services, guides, redirects }).reason === 'duplicate intent') return 'duplicate';
+  const keys = new Set(existingIntentKeys(entry.title));
+  if (queue.some((other) => other?.kind === 'blog' && typeof other.key === 'string' && other.key < entry.key && !topicSupplyMetadata(other).retired
+    && !topicSupplyMetadata(other).window && !topicSupplyMetadata(entry).window
+    && existingIntentKeys(other.title).some((key) => keys.has(key)) && checkTopicGroundability({ title: other.title, kind: 'blog', businesses }).ok)) return 'duplicate';
+  return null;
+}
+
+export function validTopicRetirement(original, next, inventory = {}) {
+  return isTopicRetirementUpdate(original, next)
+    && topicSupplyMetadata(next).retired.reason === topicRetirementReason(original, inventory);
+}
+
+export function evaluateTopicEligibility(entry, { businesses = [], publishedPosts = [], services = [], guides = [], redirects = [], consumedFingerprints = [], now = new Date() } = {}) {
+  if (topicSupplyMetadata(entry).retired) return { ok: false, reason: 'retired intent' };
+  const window = topicSupplyMetadata(entry).window;
+  if (window) {
+    const day = new Date(now).toISOString().slice(0, 10);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(window.from ?? '') || !/^\d{4}-\d{2}-\d{2}$/.test(window.through ?? '') || window.from > window.through) return { ok: false, reason: 'invalid seasonal window' };
+    if (day < window.from || day > window.through) return { ok: false, reason: 'outside seasonal window' };
+  }
+  const ground = checkTopicGroundability({ title: entry?.title, kind: entry?.kind, businesses, livePosts: publishedPosts, services, guides, redirects, consumedFingerprints });
+  if (!ground.ok) return ground;
+  const built = buildSourcePack({ topic: ground.editorialTitle, businesses: businesses.filter(liveBusiness), posts: publishedPosts, services, topics: guides, now });
+  return built.ok ? { ...ground, pack: built.pack, seasonal: Boolean(window) } : { ...ground, ok: false, reason: built.reason };
+}
+
+export function topicSupplyHealth(normal, { complete = true } = {}) {
+  const saturated = normal >= SUPPLY.target;
+  return { normal, complete, saturated, normalLabel: saturated ? '≥16' : complete ? String(normal) : 'unavailable',
+    weeksLabel: saturated ? '≥8' : complete ? String(normal / 2) : 'unavailable',
+    targetMet: saturated, low: complete ? normal < SUPPLY.lowWater : null,
+    shortfall: complete ? Math.max(0, SUPPLY.target - normal) : null };
 }
 
 export function reserveGuideEligibility({ businesses = [] } = {}) {
@@ -492,13 +539,6 @@ export function reserveGuideEligibility({ businesses = [] } = {}) {
 function neverEcho(name) {
   const value = process.env[name];
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : '';
-}
-
-// Growth hints stay in the existing rationale string, so old exporters/gates keep working.
-const GROWTH_HINT = '\nGrowth hints: ';
-export function growthHints(entry) {
-  try { return JSON.parse(String(entry?.rationale ?? '').split(GROWTH_HINT)[1] ?? '{}'); }
-  catch { return {}; }
 }
 
 export function rankTopicCandidates(candidates, weights = []) {
@@ -564,7 +604,7 @@ export function candidatesFromGsc(current, previous = [], { publishedPosts = [],
 }
 
 async function discoverFromGsc({ now, publishedPosts }) {
-  if (!process.env.GOOGLE_APPLICATION_CREDENTIALS) return [];
+  if (!process.env.GOOGLE_APPLICATION_CREDENTIALS) throw new Error('GSC credential missing');
   try {
     const { fetchGscRows, lastFullWeek } = await import('../content/ledger.mjs');
     const week = lastFullWeek(now);
@@ -577,8 +617,7 @@ async function discoverFromGsc({ now, publishedPosts }) {
     ]);
     return candidatesFromGsc(current, previous, { publishedPosts, candidateRows });
   } catch {
-    console.warn('topic discovery: GSC demand unavailable');
-    return [];
+    throw new Error('GSC demand unavailable');
   }
 }
 
@@ -657,7 +696,25 @@ async function discoverFromSerpApi() {
   return found.slice(0, 8);
 }
 
-export async function discoverTopics({ now = new Date(), publishedPosts = loadPublishedPosts(), businesses, weights } = {}) {
+export function directoryTopicCandidates({ businesses = [], services = [], now = new Date(), seasonal = false, gscStatus = 'available' } = {}) {
+  const year = new Date(now).getUTCFullYear();
+  return (seasonal ? SEASONAL_PROMPTS : DIRECTORY_FACETS).flatMap((facet) => {
+    const records = businesses.filter(liveBusiness).filter((record) => facet.pattern.test(directoryFactText(record))
+      && (!facet.category || facet.category.test(record.category ?? '')));
+    if (new Set(records.map(businessId)).size < 2) return [];
+    const category = services.find((service) => records.some((record) => record.category === service.slug));
+    const window = seasonal ? { from: `${year}-${facet.from}`, through: `${year}-${facet.through}` } : null;
+    const day = new Date(now).toISOString().slice(0, 10);
+    if (window && (day < window.from || day > window.through)) return [];
+    return [{ kind: 'blog', title: `${facet.label} in Liberty Village, Toronto`,
+      source: gscStatus === 'available' ? seasonal ? 'verified-seasonal-directory' : 'verified-directory' : 'verified-directory-fallback',
+      rationale: `Verified directory facts${category ? ` via /best/${category.slug}` : ''}; ${records.length} matching records. GSC ${gscStatus}.`,
+      growth: { supply: { origin: seasonal ? 'seasonal-directory' : 'directory-facts', gscStatus, ...(window ? { window } : {}) } } }];
+  });
+}
+
+export async function discoverTopics({ now = new Date(), publishedPosts = loadPublishedPosts(), businesses, services = [], weights,
+  gscDiscover = discoverFromGsc, posthogDiscover = discoverFromPosthog, serpDiscover = discoverFromSerpApi, onSourceStatus = () => {} } = {}) {
   const addedAt = iso(now);
   if (!businesses) {
     try { businesses = JSON.parse(fs.readFileSync(path.join(path.dirname(queuePath()), 'businesses.json'), 'utf8')); }
@@ -674,10 +731,17 @@ export async function discoverTopics({ now = new Date(), publishedPosts = loadPu
     } catch { weights = []; console.warn('topic discovery: learning weights unavailable; using neutral weights'); }
     finally { if (db) await db.close(); }
   }
-  const [gsc, posthog, serp] = await Promise.all([
-    discoverFromGsc({ now, publishedPosts }), discoverFromPosthog(), discoverFromSerpApi(),
-  ]);
-  return rankTopicCandidates([...gsc, ...posthog, ...serp], weights).map(({ growth, ...entry }) => ({
+  let gsc = [], gscStatus = 'available';
+  try { gsc = await gscDiscover({ now, publishedPosts }); }
+  catch { gscStatus = 'unavailable'; console.warn('topic discovery: GSC source failed: demand unavailable; verified directory fallback only'); }
+  onSourceStatus({ gsc: gscStatus, fallback: gscStatus === 'unavailable' ? 'verified-directory' : null });
+  // The existing googleapis path supplies weekly page/query rows. The digest's
+  // treg adapter returns top-ten aggregate totals, so is not a substitute for
+  // these demand windows. No VM/Mac execution adapter is imported here.
+  const directory = directoryTopicCandidates({ businesses, services, now, gscStatus });
+  const seasonal = directoryTopicCandidates({ businesses, services, now, seasonal: true, gscStatus });
+  const [posthog, serp] = await Promise.all([posthogDiscover(), serpDiscover()]);
+  return [gsc, directory, seasonal, posthog, serp].flatMap((group) => rankTopicCandidates(group, weights)).map(({ growth, ...entry }) => ({
     ...entry, addedAt, rationale: entry.rationale + GROWTH_HINT + JSON.stringify({ ...growth, localEvidence: localEvidenceHints(entry, businesses) }),
   }));
 }
@@ -766,7 +830,7 @@ function aliasedIntentKey(value) {
   return primaryIntentKey(text);
 }
 
-function existingIntentKeys(value) {
+export function existingIntentKeys(value) {
   const primary = primaryIntentKey(value);
   const near = nearDuplicateKey(value);
   const aliased = aliasedIntentKey(value);
@@ -849,40 +913,72 @@ function primaryIntentPages({ services, guides, publishedPosts, redirects = [] }
   return primary;
 }
 
-export async function appendDiscoveredTopics(queue, discoveries, { publishedPosts = [], services = [], guides = [], redirects = [], log = console.warn } = {}) {
-  let next = queue ?? loadTopicQueue();
+export async function appendDiscoveredTopics(queue, discoveries, { publishedPosts = [], services = [], guides = [], redirects = [], businesses = [],
+  consumedFingerprints = [], occupiedFingerprints = [], now = new Date(), log = console.warn } = {}) {
+  let next = structuredClone(queue ?? loadTopicQueue());
   const added = [];
+  const retired = [];
+  const rejected = {};
+  const reject = (reason) => { rejected[reason] = (rejected[reason] ?? 0) + 1; };
+  const inventory = { businesses, publishedPosts, services, guides, redirects, consumedFingerprints, now };
+  // Keep at least sixteen admission slots in the existing 25-mutation batch.
+  for (const entry of next.topics ?? []) {
+    if (retired.length >= 9) break;
+    const reason = topicRetirementReason(entry, { ...inventory, queue: next.topics });
+    if (!reason) continue;
+    const replacement = withTopicSupplyMetadata(entry, { retired: { reason, at: iso(now) } });
+    next.topics[next.topics.indexOf(entry)] = replacement;
+    retired.push(replacement);
+  }
   const primaryPages = primaryIntentPages({ services, guides, publishedPosts, redirects });
-  const seenIntents = new Set((next.topics ?? []).map((entry) => (
+  const eligibleQueue = (next.topics ?? []).filter((entry) => entry.kind !== 'blog' || evaluateTopicEligibility(entry, inventory).ok);
+  const seenIntents = new Set(eligibleQueue.map((entry) => (
     `${entry?.kind ?? ''}|${intentFingerprint(entry?.title)}`
   )));
   const seenNear = new Set([
-    ...(next.topics ?? []).flatMap((entry) => existingNearKeys(entry?.title).map((key) => `${entry?.kind ?? ''}|${key}`)),
+    ...eligibleQueue.flatMap((entry) => existingNearKeys(entry?.title).map((key) => `${entry?.kind ?? ''}|${key}`)),
     ...publishedTitles(publishedPosts).flatMap((title) => existingNearKeys(title).map((key) => `blog|${key}`)),
   ]);
+  const seenSemantic = new Set(eligibleQueue.filter((entry) => entry.kind === 'blog').flatMap((entry) => existingIntentKeys(entry.title)));
   for (const discovery of discoveries) {
-    if (added.length >= 25) break;
+    if (added.length + retired.length >= 25) break;
     const primary = discovery?.kind === 'blog' && (existingIntentPage(discovery.title, primaryPages)
       || discovery.source === 'gsc' && existingGscIntentPage(discovery.title, primaryPages));
     if (primary) {
       // The ledger records completed actions, not suggestions. There is no
       // suggestion writer in this branch: keep the existing URL and log the skip.
       log(`topic discovery: intent already served; keeping ${primary}`);
+      reject('duplicate intent');
       continue;
     }
     const normalized = normalizeDiscovery(discovery);
-    if (!normalized) continue;
+    if (!normalized) { reject('invalid discovery'); continue; }
+    if (normalized.kind === 'blog') {
+      const checked = evaluateTopicEligibility(normalized, { ...inventory, consumedFingerprints: [...consumedFingerprints, ...occupiedFingerprints] });
+      if (!checked.ok) { reject(checked.reason); continue; }
+    }
     const fingerprint = `${normalized?.kind ?? ''}|${intentFingerprint(normalized?.title)}`;
     const near = `${normalized?.kind ?? ''}|${nearDuplicateKey(normalized?.title)}`;
-    if (seenIntents.has(fingerprint) || seenNear.has(near)) continue;
+    const semantic = normalized.kind === 'blog' ? existingIntentKeys(normalized.title) : [];
+    if (seenIntents.has(fingerprint) || seenNear.has(near) || semantic.some((key) => seenSemantic.has(key))) { reject('duplicate queue intent'); continue; }
     seenIntents.add(fingerprint);
     seenNear.add(near);
+    for (const key of semantic) seenSemantic.add(key);
     const result = appendTopic(next, normalized);
     next = result.queue;
     if (result.added) added.push(result.entry);
   }
   next.topics = [...next.topics].sort((a, b) => (Number(growthHints(b).score) || 0) - (Number(growthHints(a).score) || 0));
-  return { queue: next, added };
+  return { queue: next, added, retired, rejected };
+}
+
+export async function discoveryIntentState(db, { now = new Date() } = {}) {
+  const { consumedFingerprints, weekStartUtc } = await import('../content/cadence.mjs');
+  const occupied = await consumedFingerprints(db, { target: db.target });
+  const rows = (await db.query(`select intent_fingerprint,outcome,week_start_utc::text as week from content.cadence_attempts
+    where target=$1 and lane='content' and (outcome in ('consumed','late-smoked') or week_start_utc=$2)`, [db.target, weekStartUtc(now)])).rows;
+  return { consumedFingerprints: rows.filter((row) => ['consumed', 'late-smoked'].includes(row.outcome)).map((row) => row.intent_fingerprint),
+    occupiedFingerprints: [...new Set([...occupied, ...rows.filter((row) => row.week === weekStartUtc(now)).map((row) => row.intent_fingerprint)])] };
 }
 
 function parseCli(argv) {
@@ -927,12 +1023,21 @@ async function main() {
   }
   if (command === 'discover') {
     const current = loadTopicQueue();
-    const discoveries = await discoverTopics();
     // The trusted runner exports current LIVE DB records before this command.
     const dataDir = path.dirname(queuePath());
+    const businesses = loadPublishedPosts(path.join(dataDir, 'businesses.json'));
+    const services = loadPublishedPosts(path.join(dataDir, 'services.json'));
+    const now = new Date();
+    // Failure to read occupancy is unavailable supply, never a free intent.
+    const { openDb } = await import('../content/db.mjs');
+    const db = await openDb();
+    let intents;
+    try { intents = await discoveryIntentState(db, { now }); }
+    finally { await db.close(); }
+    const discoveries = await discoverTopics({ businesses, services, now });
     const result = await appendDiscoveredTopics(current, discoveries, {
       publishedPosts: loadPublishedPosts(),
-      services: loadPublishedPosts(path.join(dataDir, 'services.json')),
+      businesses, services, now, ...intents,
       guides: loadPublishedPosts(path.join(dataDir, 'topics.json')),
       redirects: await siteRedirects(),
     });
@@ -940,6 +1045,8 @@ async function main() {
     writeOutput({
       added: String(result.added.length),
       topic_keys: result.added.map((entry) => entry.key).join(','),
+      retired: String(result.retired.length),
+      rejected: JSON.stringify(result.rejected),
     });
     console.log(`Appended ${result.added.length} topic(s) to ${queuePath()}.`);
     return;
