@@ -77,11 +77,11 @@ test('preflight never retries non-connect failures or makes a third attempt', as
   assert.equal(calls, 2); assert.equal(waits, 1);
   assert.equal(logs.filter((row) => row.event === 'cadence-preflight-attempt').length, 2);
   // An incorrectly routed write failure cannot gain preflight retry authority.
-  calls = 0;
+  calls = 0; waits = 0;
   await assert.rejects(runCadencePreflight('test', { cliCall: () => {
     calls++; throw Object.assign(new Error('fixture'), { cliFailure: connectTimeout(['submit']) });
-  }, wait: async () => assert.fail('write timeout must never retry') }));
-  assert.equal(calls, 1);
+  }, wait: async () => { waits++; } }));
+  assert.equal(calls, 1); assert.equal(waits, 0, 'write timeout must never retry');
 });
 
 test('every CLI failure persists only its bounded redacted envelope and real operation, including allowed exits; writes never retry', (t) => {

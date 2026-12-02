@@ -112,6 +112,10 @@ const ENTRIES = {
     title: 'Could not reach the content database',
     cause: 'A network problem stopped the run from talking to the content database.', impact: NO_CHANGE, action: RETRY,
   },
+  'cli-db-connect-timeout': {
+    title: 'Could not reach the content database',
+    cause: 'The connection to the content database timed out before it was ready.', impact: NO_CHANGE, action: RETRY,
+  },
   'cli-server': {
     title: 'Content database had a server error',
     cause: 'The content database returned a server error.', impact: NO_CHANGE, action: RETRY,
