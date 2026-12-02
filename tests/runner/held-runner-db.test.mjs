@@ -135,6 +135,26 @@ for (const refusal of ['unsupported-grounding', 'insufficient-sources']) {
   });
 }
 
+test('prepare admission StateError closes unsubmitted attempts when pending public work fills capacity', { skip }, async (t) => {
+  const x = await stack(t);
+  const sample = (await readLive(x.db)).datasets.posts.records.find(p => p.category !== 'news');
+  for (const slug of ['pending-output-one', 'pending-output-two']) {
+    await publishDirect(x.db, { kind: 'blog', idempotencyKey: slug, items: [{ dataset: 'posts', key: slug, payload: { ...sample, slug, title: slug } }] });
+  }
+  const before = (await readLive(x.db)).snapshot_id;
+  const beforeSite = await x.siteState();
+  let error;
+  try { x.run(true); } catch (caught) { error = caught; }
+  assert.ok(x.generated.length > 0, 'the admission refusal must follow a generated candidate');
+  assert.equal(x.cli(['cadence', 'unresolved', '--lane', 'content']).length, 0, 'an admission StateError must not leave an open attempt');
+  assert.match(error?.message ?? '', /cadence content deficit/);
+  const attempts = x.cli(['cadence', 'status', '--week-start', WEEK]).attempts;
+  assert.ok(attempts.every(a => a.outcome === 'failed-before-submit' && a.submission_id === null));
+  assert.equal((await readLive(x.db)).snapshot_id, before);
+  assert.deepEqual(await x.siteState(), beforeSite);
+  assert.equal((await x.db.query("select count(*)::int as n from content.submissions where state in ('preparing','prepared')")).rows[0].n, 0);
+});
+
 for (const phase of ['held:inserted','recordRound:go','held:prepared','publishSubmission']) {
   test(`real runner resumes ${phase} fault using the original held attempt`, { skip }, async (t) => {
     const x = await stack(t);

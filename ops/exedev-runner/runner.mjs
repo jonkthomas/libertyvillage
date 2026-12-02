@@ -1348,7 +1348,7 @@ function attemptBlogIntent(run, slotNumber, token, candidate, snapshot, existing
       const found = parseJson(deps.cli(['lookup', '--idempotency-key', key, '--target', run.target]).stdout);
       const failure = Object.assign(new Error('content gate failed'), { cliFailure: response.cliFailure });
       if (found.submissionId != null) { failure.stuckSubmissionId = Number(found.submissionId); throw failure; }
-      if (['cli-validation','cli-conflict'].includes(response.cliFailure?.reason)) return fail('submit-refused');
+      if (['cli-validation','cli-conflict','cli-state'].includes(response.cliFailure?.reason)) return fail('submit-refused');
       throw failure;
     }
   }
