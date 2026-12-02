@@ -28,7 +28,9 @@ import {
 } from './recovery.mjs';
 import { writeOutput } from './github.mjs';
 import { KIND_POLICIES } from './constants.mjs';
-import { buildSourcePack, canonicalJson, DIRECTORY_FACETS, SEASONAL_PROMPTS, directoryFactText } from './blog-source-pack.mjs';
+import { buildSourcePack, DIRECTORY_FACETS, SEASONAL_PROMPTS, directoryFactText } from './blog-source-pack.mjs';
+import { GROWTH_HINT, growthHints, topicSupplyMetadata, withTopicSupplyMetadata, isTopicRetirementUpdate } from '../lib/topic-retirement.mjs';
+export { growthHints, topicSupplyMetadata, withTopicSupplyMetadata } from '../lib/topic-retirement.mjs';
 
 export const MAX_QUEUE_ATTEMPTS = RECOVERY_MAX_QUEUE_ATTEMPTS;
 export const ABANDONMENT_EXPIRY_DAYS = ABANDON_EXPIRY_DAYS;
@@ -483,17 +485,6 @@ export function checkTopicGroundability({ title, kind, businesses = [], livePost
   return { ok: true, reason: 'groundable', fingerprint, editorialTitle, supportingRecordIds };
 }
 
-// Rationale is the existing persisted metadata seam (also used by growth).
-// Re-evaluate facts on every admission/use; never persist a source pack here.
-export function topicSupplyMetadata(entry) {
-  return growthHints(entry).supply ?? {};
-}
-
-export function withTopicSupplyMetadata(entry, supply) {
-  const rationale = String(entry.rationale ?? '').split(GROWTH_HINT)[0];
-  return { ...entry, rationale: rationale + GROWTH_HINT + JSON.stringify({ ...growthHints(entry), supply: { ...topicSupplyMetadata(entry), ...supply } }) };
-}
-
 export function topicRetirementReason(entry, { queue = [], businesses = [], publishedPosts = [], services = [], guides = [], redirects = [], consumedFingerprints = [] } = {}) {
   if (entry?.kind !== 'blog' || topicSupplyMetadata(entry).retired) return null;
   const check = (extra) => checkTopicGroundability({ title: entry.title, kind: 'blog', ...extra });
@@ -507,10 +498,8 @@ export function topicRetirementReason(entry, { queue = [], businesses = [], publ
 }
 
 export function validTopicRetirement(original, next, inventory = {}) {
-  const retired = topicSupplyMetadata(next).retired;
-  if (!original || !retired || Object.keys(retired).sort().join(',') !== 'at,reason' || !Number.isFinite(Date.parse(retired.at))) return false;
-  const reason = topicRetirementReason(original, inventory);
-  return Boolean(reason && retired.reason === reason && canonicalJson(next) === canonicalJson(withTopicSupplyMetadata(original, { retired })));
+  return isTopicRetirementUpdate(original, next)
+    && topicSupplyMetadata(next).retired.reason === topicRetirementReason(original, inventory);
 }
 
 export function evaluateTopicEligibility(entry, { businesses = [], publishedPosts = [], services = [], guides = [], redirects = [], consumedFingerprints = [], now = new Date() } = {}) {
@@ -550,13 +539,6 @@ export function reserveGuideEligibility({ businesses = [] } = {}) {
 function neverEcho(name) {
   const value = process.env[name];
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : '';
-}
-
-// Growth hints stay in the existing rationale string, so old exporters/gates keep working.
-const GROWTH_HINT = '\nGrowth hints: ';
-export function growthHints(entry) {
-  try { return JSON.parse(String(entry?.rationale ?? '').split(GROWTH_HINT)[1] ?? '{}'); }
-  catch { return {}; }
 }
 
 export function rankTopicCandidates(candidates, weights = []) {

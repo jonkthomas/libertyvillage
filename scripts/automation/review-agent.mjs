@@ -109,9 +109,9 @@ export const LENSES = {
     'CODE lens: JSON shape, slugs, categories, images, and required fields must match surrounding data.',
   ],
   'topic-discovery': [
-    'QUEUE lens: this must be an append-only data/topic-queue.json change; preserve every base entry byte-for-byte, reject duplicate keys/topics, and require the existing queue schema.',
+    'QUEUE lens: require the existing data/topic-queue.json schema and preserve every base entry byte-for-byte, except a retirement update that only adds supply.retired {at, reason} inside the rationale Growth hints JSON. The at timestamp must be valid and reason must be duplicate or consumed, verified by the trusted content policy. All other row fields, rationale text and metadata must remain unchanged; reject every other change to existing entries, including deletion or alteration/removal of an existing retirement. Reject duplicate keys and duplicate newly appended active topics; retained retired rows are not new candidates.',
     'RELEVANCE lens: every appended topic must have clear Liberty Village, Toronto local intent and a credible source/rationale; reject geographically confused People Also Ask contamination such as Liberty Township or unrelated places named Liberty.',
-    'QUALITY lens: titles must be specific, useful candidate topics rather than spam, near-duplicates, malformed queries, or unsupported claims; branchPrefix and kind must route to an existing blog or SEO lane.',
+    'QUALITY lens: assess newly appended active topics; their titles must be specific, useful candidates rather than spam, near-duplicates, malformed queries, or unsupported claims; branchPrefix and kind must route to an existing blog or SEO lane. Do not reject a preserved retired row for the duplicate/consumed intent its retirement records.',
   ],
   promotion: [
     'DATA lens: cumulative consistency across every changed record in the complete staging range.',
