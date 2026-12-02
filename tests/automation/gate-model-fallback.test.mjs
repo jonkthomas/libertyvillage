@@ -25,10 +25,11 @@ const WITHDRAWAL_MESSAGES = [
   `${GATE_MODEL} is no longer available on OpenRouter: no provider serves this model anymore`,
   `${GATE_MODEL} is no longer available on OpenRouter`,
   `no provider serves this model anymore`,
-  // SDK 0.3.222 rewrites a loopback HTTP 404 to this thrown error, after
-  // yielding a success/is_error result with no errors array (Opus R1).
-  `Claude Code returned an error result: There's an issue with the selected model (${GATE_MODEL}). It may not exist or you may not have access to it. Run --model to pick a different model.`,
 ];
+
+// SDK 0.3.222 rewrites any HTTP 404 to this error, including access/routing
+// failures for a model that is still listed. The wrapper alone is ambiguous.
+const SDK_404 = `Claude Code returned an error result: There's an issue with the selected model (${GATE_MODEL}). It may not exist or you may not have access to it. Run --model to pick a different model.`;
 
 for (const [index, message] of WITHDRAWAL_MESSAGES.entries()) {
   for (const channel of ['transport', 'sdkErrors']) {
@@ -50,6 +51,60 @@ for (const [index, message] of WITHDRAWAL_MESSAGES.entries()) {
     assert.equal(fakeAgent.calls.length, 1);
   });
 }
+
+for (const channel of ['transport', 'sdkErrors']) {
+  for (const catalog of ['listed', 'delisted', 'unreachable']) {
+    test(`ambiguous SDK 404: ${channel} with fresh catalog ${catalog}`, async (t) => {
+      t.after(() => { globalThis.__lvFakeOpenRouterModels = undefined; });
+      const failure = new Error(SDK_404);
+      // Preflight sees the primary listed. Only a fresh catalog read after
+      // the actual failure can see the change and authorize a fallback.
+      queueAgent(() => {
+        globalThis.__lvFakeOpenRouterModels = catalog === 'unreachable' ? null
+          : catalog === 'delisted' ? [...GATE_MODEL_FALLBACKS] : [...GATE_MODELS];
+        if (channel === 'transport') throw failure;
+        return { type: 'result', subtype: 'error_during_execution', errors: [SDK_404] };
+      }, verdict(GATE_MODEL_FALLBACKS[0]));
+      const review = () => reviewRows({ kind: 'news', lenses: ['Score the sample.'], document: DOCUMENT, contentSha: CONTENT_SHA });
+      if (catalog === 'delisted') {
+        const raw = await review();
+        assert.deepEqual(fakeAgent.calls.map((call) => call.options.model), [GATE_MODEL, GATE_MODEL_FALLBACKS[0]]);
+        assert.equal(raw.judgedByFallback, true);
+        assert.equal(evaluateVerdict(raw, CONTENT_SHA).ok, true);
+      } else {
+        await assert.rejects(review, (error) => channel === 'transport' ? error === failure : error.sdkErrors === SDK_404);
+        assert.equal(fakeAgent.calls.length, 1, 'ambiguous access/routing failures must fail closed');
+      }
+    });
+  }
+}
+
+test('ambiguous SDK wrapper is never direct proof of model unavailability', () => {
+  assert.equal(isModelUnavailableError(new Error(SDK_404)), false);
+});
+
+test('ambiguous SDK wrapper in assistant prose never authorizes a fallback, even after delisting', async (t) => {
+  t.after(() => { globalThis.__lvFakeOpenRouterModels = undefined; });
+  queueAgent(() => {
+    globalThis.__lvFakeOpenRouterModels = [...GATE_MODEL_FALLBACKS];
+    return { type: 'result', subtype: 'success', is_error: true, result: SDK_404 };
+  }, verdict(GATE_MODEL_FALLBACKS[0]));
+  await assert.rejects(reviewRows({ kind: 'news', lenses: ['Score the sample.'], document: DOCUMENT, contentSha: CONTENT_SHA }),
+    (error) => error.sdkErrors === '' && error.message.includes(SDK_404));
+  assert.equal(fakeAgent.calls.length, 1);
+});
+
+test('ambiguous SDK 404 checks the actual failing fallback model against the fresh catalog', async (t) => {
+  t.after(() => { globalThis.__lvFakeOpenRouterModels = undefined; });
+  const failing = GATE_MODEL_FALLBACKS[0];
+  queueAgent(new Error(`${GATE_MODEL} is no longer available on OpenRouter`), () => {
+    globalThis.__lvFakeOpenRouterModels = GATE_MODELS.filter((model) => model !== failing);
+    throw new Error(SDK_404.replaceAll(GATE_MODEL, failing));
+  }, verdict(GATE_MODEL_FALLBACKS[1]));
+  const raw = await reviewRows({ kind: 'news', lenses: ['Score the sample.'], document: DOCUMENT, contentSha: CONTENT_SHA });
+  assert.deepEqual(fakeAgent.calls.map((call) => call.options.model), [...GATE_MODELS]);
+  assert.equal(raw.model, GATE_MODEL_FALLBACKS[1]);
+});
 
 test('judging provenance is trusted metadata, never the assistant self-report', async () => {
   queueAgent({ ...verdict(GATE_MODEL), judgedByFallback: true });

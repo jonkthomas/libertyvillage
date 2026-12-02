@@ -312,15 +312,18 @@ async function runStructured({ model, prompt, schema, budget }) {
 // Model-unavailability is the only retriable-with-fallback condition: an HTTP
 // 400/404 naming the model (withdrawn id, no endpoints). A real verdict, schema
 // violation or any other error never falls through to another model.
-const MODEL_UNAVAILABLE = /not a valid model|no endpoints|model_not_found|no such model|model not found|is no longer available on OpenRouter|no provider serves this model|issue with the selected model/i;
-export function isModelUnavailableError(error) {
+const MODEL_UNAVAILABLE = /not a valid model|no endpoints|model_not_found|no such model|model not found|is no longer available on OpenRouter|no provider serves this model/i;
+const AMBIGUOUS_MODEL_ERROR = /issue with the selected model/i;
+function modelErrorText(error) {
   // D1: unavailability is classified ONLY from SDK/transport error text. A
   // fail-closed error carries the SDK's own error string in `sdkErrors` and may
   // also quote untrusted assistant prose in its message — test only sdkErrors
   // there. Errors thrown by the transport itself (an OpenRouter HTTP 400/404)
   // carry no sdkErrors, so their provider message remains the source.
-  if (typeof error?.sdkErrors === 'string') return MODEL_UNAVAILABLE.test(error.sdkErrors);
-  return MODEL_UNAVAILABLE.test(String(error?.message ?? ''));
+  return typeof error?.sdkErrors === 'string' ? error.sdkErrors : String(error?.message ?? '');
+}
+export function isModelUnavailableError(error) {
+  return MODEL_UNAVAILABLE.test(modelErrorText(error));
 }
 
 // Credit-free catalog preflight: warn (and skip) a withdrawn primary before any
@@ -362,7 +365,15 @@ export async function runGate({ prompt, schema, budget = 4 }) { // Claude-equiva
       if (model !== GATE_MODEL) console.error(`gate model fallback: ${GATE_MODEL} was unavailable; judged by ${model}`);
       return raw;
     } catch (error) {
-      if (!isModelUnavailableError(error)) throw error;
+      if (!isModelUnavailableError(error)) {
+        // The SDK uses this wrapper for any 404, including access/routing
+        // failures. Only a fresh catalog confirming this judge was delisted
+        // can authorize fallback; catalog failure preserves the original error.
+        if (!AMBIGUOUS_MODEL_ERROR.test(modelErrorText(error))) throw error;
+        let listed;
+        try { listed = await listedOpenRouterModels(); } catch { throw error; }
+        if (listed.has(model)) throw error;
+      }
       lastError = error;
     }
   }
