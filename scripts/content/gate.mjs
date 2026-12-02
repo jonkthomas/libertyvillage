@@ -15,7 +15,8 @@ import { describeRowContract } from './repair-rules.mjs';
 import { actorFor, blogDraftBindingErrors, checkKindPolicy, KIND_RULES, liveContext, policyDeps, recheckImages, sourceRefFor } from './submit.mjs';
 import { notifyFailure, propagate } from './deploy.mjs';
 import { formatGateError, postSlack } from './notify.mjs';
-import { lintPost } from '../blog-lint.mjs';
+import { lintPost, resolveLintMode } from '../blog-lint.mjs';
+import { voiceBlocking } from '../lib/lv-voice-lint.mjs';
 import { trimEvidence } from '../automation/news-preflight.mjs';
 
 import { BLOCKING_SEVERITIES, GATE_MODEL, MAX_REPAIRS } from '../automation/constants.mjs';
@@ -31,9 +32,12 @@ import { checkTopicGroundability } from '../automation/topic-queue.mjs';
 
 // Approval binds the policy actually executed, including the review prompt/lenses.
 export function heldPolicyIdentity() {
-  const files = ['./gate.mjs', './submit.mjs', './validate.mjs', './lenses.mjs', './review-document.mjs', './images.mjs',
-    '../blog-lint.mjs', '../automation/blog-source-pack.mjs', '../automation/topic-queue.mjs', '../automation/policy.mjs', '../automation/review-agent.mjs', '../automation/constants.mjs'];
-  return createHash('sha256').update(files.map((file) => fs.readFileSync(new URL(file, import.meta.url), 'utf8')).join('\n')).digest('hex');
+  const files = ['./gate.mjs', './submit.mjs', './validate.mjs', './lenses.mjs', './review-document.mjs', './images.mjs', './canonical.mjs', './repair-adapter.mjs', './repair-rules.mjs',
+    '../blog-lint.mjs', '../lib/lv-voice-lint.mjs', '../lib/referenced-businesses.mjs', '../automation/blog-source-pack.mjs', '../automation/topic-queue.mjs',
+    '../automation/policy.mjs', '../automation/preflight.mjs', '../automation/record-rules.mjs', '../automation/record-repair.mjs', '../automation/recovery.mjs',
+    '../automation/review-agent.mjs', '../automation/constants.mjs'];
+  return createHash('sha256').update(files.map((file) => fs.readFileSync(new URL(file, import.meta.url), 'utf8')).join('\n'))
+    .update(JSON.stringify({ lintMode: resolveLintMode(process.env), voiceBlocking: voiceBlocking(process.env) })).digest('hex');
 }
 
 async function heldImages(db, items, checkout, target) {

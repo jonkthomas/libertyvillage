@@ -336,9 +336,11 @@ for (const change of ['source', 'image', 'policy', 'wrong-token', 'wrong-week', 
       await x.db.query('update content.assets set bytes=$2 where path=$1', [image, Buffer.from('changed')]);
     }
     if (change === 'policy') {
-      const claim = await store.claimSubmission(x.db, work.id, { owner: 'test' });
-      await assert.rejects(store.publishSubmission(x.db, work.id, claim.token, { heldRelease: { token: work.token, clock: () => at(2).getTime(), policyIdentity: 'old-policy', validate: async () => {} } }), /approval changed/);
-      await store.releaseClaim(x.db, work.id, claim.token);
+      const prior = process.env.LINT_MODE;
+      process.env.LINT_MODE = prior === 'warn' ? 'fail' : 'warn';
+      try { await assert.rejects(x.release(work), /approval changed/); }
+      finally { if (prior === undefined) delete process.env.LINT_MODE; else process.env.LINT_MODE = prior; }
+      assert.equal((await store.getSubmission(x.db, work.id)).submission.state, 'prepared');
       return;
     }
     if (change === 'wrong-token') work.token = '00000000-0000-0000-0000-000000000000';
