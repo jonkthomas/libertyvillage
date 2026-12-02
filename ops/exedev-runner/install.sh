@@ -30,4 +30,7 @@ systemctl daemon-reload
 # The refresh loop (seo-improvements job) stays off on every reinstall until its
 # staging proof is accepted (#182, docs/runbooks/refresh-loop.md); go-live enables it by hand.
 systemctl disable --now lv-runner-seo-improvements.timer
-echo 'Installed runner. Refresh (SEO) timer disabled pending staging acceptance (#182); other timer states unchanged.'
+# Install code only; roundup needs the coordinated mode/launcher/runner/source
+# boundary and approved provider budget before any separately authorized enable.
+systemctl disable --now lv-runner-weekly-roundup.timer
+echo 'Installed runner. Refresh (SEO) and weekly roundup timers disabled pending activation acceptance; other timer states unchanged.'

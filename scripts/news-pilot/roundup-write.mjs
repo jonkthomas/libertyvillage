@@ -100,6 +100,10 @@ export async function writeRoundup(pack, { env = process.env, resolved, reviewer
   deadline = Date.now() + 600_000, businesses, lintPostFn = lintPost } = {}) {
   const units = pack.units || [];
   if (!units.length) throw new Error('roundup_no_units');
+  if (callModel === generateDraftWithModel) {
+    const { assertRoundupPaidProvider } = await import('../content/roundup-mode.mjs');
+    assertRoundupPaidProvider('model');
+  }
   const author = resolved || await resolveModelProvider(env);
   if (!author.ok) throw new Error(`roundup_writer_unavailable:${author.error}`);
   let modelCalls = 0;
