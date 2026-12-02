@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { JOBS, acceptGeneratedOutput, alertFailure, assertTarget, childEnv, changedPaths, classifyCliFailure, command, copyGenerated, copyScratchTree, failureReason, generatedPathsForTransfer, hasOneNewBlogPost, allowedGeneratedPath, seoCodeSuggestionPath, readScratchHead, slotKey, sourceEnv, trustedEnv, generatorEnv } from '../../ops/exedev-runner/runner.mjs';
+import { JOBS, acceptGeneratedOutput, alertFailure, alertText, assertTarget, childEnv, changedPaths, classifyCliFailure, command, copyGenerated, copyScratchTree, failureReason, gateDiagnostic, generatedPathsForTransfer, hasOneNewBlogPost, allowedGeneratedPath, seoCodeSuggestionPath, readScratchHead, slotKey, sourceEnv, trustedEnv, generatorEnv } from '../../ops/exedev-runner/runner.mjs';
+import { GATE_MODEL, GATE_MODEL_FALLBACKS } from '../../scripts/automation/constants.mjs';
 
 const dirname = path.dirname(fileURLToPath(import.meta.url));
 const owned = path.resolve(dirname, '../../ops/exedev-runner');
@@ -262,7 +263,7 @@ test('news preflight and artifact handoff are ordered before submit', () => {
   const drafting = runner.indexOf("source('scripts/news-pilot/run.mjs'", preflight);
   assert.ok(preflight > 0 && drafting > preflight);
   assert.match(runner, /published\.published !== 1/);
-  assert.match(runner, /submitAndGate\(job, target, slot, log, \['--news-out', publish\]\)/);
+  assert.match(runner, /submitAndGate\(job, target, slot, log, \['--news-out', publish\], null, notifications\)/);
   assert.match(runner, /if \(request\.dryRun\) return \{ dryRun: true \}/);
 });
 
@@ -271,6 +272,35 @@ test('installer keeps the unaccepted SEO writer disabled without toggling other 
   assert.match(install, /systemctl daemon-reload[\s\S]*systemctl disable --now lv-runner-seo-improvements\.timer/);
   assert.doesNotMatch(install, /systemctl enable/);
   assert.match(install, /other timer states unchanged/);
+});
+
+test('gate log records the judging model on success and flags a fallback-approved publish', () => {
+  const receipt = { submissionId: 7, state: 'published', decision: 'go', overall: 8.5, repairs: 1,
+    model: GATE_MODEL_FALLBACKS[0], judgedByFallback: true, published: 1, deploy: null, smoke: null, notified: null };
+  assert.deepEqual(gateDiagnostic({ code: 0, stdout: JSON.stringify(receipt) }),
+    { decision: 'go', model: GATE_MODEL_FALLBACKS[0], judgedByFallback: true });
+  // A primary-judged publish logs the model without the fallback flag.
+  const primary = { ...receipt, model: GATE_MODEL };
+  delete primary.judgedByFallback;
+  assert.deepEqual(gateDiagnostic({ code: 0, stdout: JSON.stringify(primary) }),
+    { decision: 'go', model: GATE_MODEL });
+  // Oversized or unparsable success stdout still degrades to no diagnostic.
+  assert.deepEqual(gateDiagnostic({ code: 0, stdout: 'not json' }), {});
+});
+
+test('a fallback-judged publish alerts through the runner webhook path with a short line', async () => {
+  // Success-path alert: the generic "did not finish" text must never be used.
+  const line = alertText({ job: 'weekly-blog', target: 'staging', slot: '202612020917-abcd1234', fallbackJudge: GATE_MODEL_FALLBACKS[1] });
+  assert.match(line, /published via fallback judge deepseek\/deepseek-v4-pro-0813\./);
+  assert.doesNotMatch(line, /did not finish/);
+  let body;
+  const sent = await alertFailure({ webhook: 'https://slack.example/secret', job: 'weekly-blog', target: 'staging',
+    slot: '202612020917-abcd1234', fallbackJudge: GATE_MODEL_FALLBACKS[1] }, async (_url, init) => { body = JSON.parse(init.body); return { ok: true }; });
+  assert.equal(sent, true);
+  assert.match(body.text, /published via fallback judge deepseek\/deepseek-v4-pro-0813\./);
+  assert.match(body.text, /Why it matters: The primary gate model was unavailable/);
+  assert.doesNotMatch(body.text, /did not finish|slack\.example/);
+  assert.equal(await alertFailure({ webhook: null, job: 'weekly-blog', target: 'staging', slot: 'x', fallbackJudge: GATE_MODEL_FALLBACKS[1] }), false);
 });
 
 test('failure alert contains only a non-secret run reference and reports delivery failure', async () => {

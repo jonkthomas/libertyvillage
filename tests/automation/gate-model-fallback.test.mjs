@@ -92,3 +92,68 @@ test('verdict contract: every configured gate model is a valid verdict model', (
   assert.ok(isModelUnavailableError(new Error('404: no endpoints found for moonshotai/x')));
   assert.equal(isModelUnavailableError(new Error('agent failed closed: error_during_execution')), false);
 });
+
+test('D1: assistant prose shaped like a transport error never triggers fallback', async () => {
+  // A bare result whose text quotes "model not found" is untrusted judge
+  // output, not SDK error text: the gate must fail closed on it, not fall
+  // through to the next configured model.
+  queueAgent({ type: 'result', subtype: 'success', result: 'I cannot comply: moonshotai/kimi-k3.1-pro is not a valid model ID.' });
+  await assert.rejects(
+    reviewRows({ kind: 'news', lenses: ['Score the sample.'], document: DOCUMENT, contentSha: CONTENT_SHA }),
+    /agent failed closed: success: I cannot comply/,
+  );
+  assert.equal(fakeAgent.calls.length, 1);
+  // The same error classified directly: message quotes the pattern, but the
+  // trusted sdkErrors channel is empty, so it is not model-unavailable.
+  const failClosed = Object.assign(new Error('agent failed closed: success: not a valid model'), { sdkErrors: '' });
+  assert.equal(isModelUnavailableError(failClosed), false);
+  const sdkReported = Object.assign(
+    new Error('agent failed closed: error_during_execution: API Error: 404 no endpoints found for moonshotai/kimi-k3.1-pro'),
+    { sdkErrors: 'API Error: 404 no endpoints found for moonshotai/kimi-k3.1-pro' },
+  );
+  assert.ok(isModelUnavailableError(sdkReported));
+});
+
+test('D1: SDK-reported error text in a result message still falls through in order', async () => {
+  // A result message that carries the SDK's own errors array is trusted
+  // transport text: the primary is unavailable and the fallback judges.
+  queueAgent(
+    { type: 'result', subtype: 'error_during_execution', errors: ['API Error: 404 no endpoints found for moonshotai/kimi-k3.1-pro'] },
+    verdict(GATE_MODEL_FALLBACKS[0]),
+  );
+  const raw = await reviewRows({ kind: 'news', lenses: ['Score the sample.'], document: DOCUMENT, contentSha: CONTENT_SHA });
+  assert.equal(raw.model, GATE_MODEL_FALLBACKS[0]);
+  assert.equal(fakeAgent.calls.length, 2);
+});
+
+test('D3: the verdict records the model actually called, not the judge\'s self-report', async () => {
+  // Primary is unavailable; the fallback judges but self-reports the primary
+  // model id. The verdict must record the fallback (who actually judged).
+  queueAgent(
+    new Error(`API Error: 400 ${GATE_MODEL} is not a valid model ID`),
+    verdict(GATE_MODEL),
+  );
+  const raw = await reviewRows({ kind: 'news', lenses: ['Score the sample.'], document: DOCUMENT, contentSha: CONTENT_SHA });
+  assert.equal(raw.model, GATE_MODEL_FALLBACKS[0]);
+  assert.ok(evaluateVerdict(raw, CONTENT_SHA).ok, 'overwritten provenance still satisfies the verdict contract');
+});
+
+test('catalog fetch failure fails open to the full ordered model list', async (t) => {
+  globalThis.__lvFakeOpenRouterModels = null; // listedOpenRouterModels throws
+  t.after(() => { globalThis.__lvFakeOpenRouterModels = undefined; });
+  queueAgent(verdict(GATE_MODEL));
+  const raw = await reviewRows({ kind: 'news', lenses: ['Score the sample.'], document: DOCUMENT, contentSha: CONTENT_SHA });
+  assert.equal(raw.model, GATE_MODEL); // primary judged: no reordering, no fallback
+  assert.equal(fakeAgent.calls.length, 1);
+});
+
+test('403 and 429 never fall through to the next gate model', async () => {
+  for (const message of ['API Error: 403 insufficient credits', 'API Error: 429 rate limit exceeded']) {
+    queueAgent(new Error(message));
+    await assert.rejects(
+      reviewRows({ kind: 'news', lenses: ['Score the sample.'], document: DOCUMENT, contentSha: CONTENT_SHA }),
+      new RegExp(message.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')),
+    );
+    assert.equal(fakeAgent.calls.length, 1, `${message}: no retry against the fallback order`);
+  }
+});

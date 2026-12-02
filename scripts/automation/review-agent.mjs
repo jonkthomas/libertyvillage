@@ -297,7 +297,14 @@ async function runStructured({ model, prompt, schema, budget }) {
     // diagnosable from the CLI envelope and runner outcome, not a bare subtype.
     const errors = Array.isArray(result?.errors) && result.errors.length ? String(result.errors.join(' | ')).slice(0, 400) : '';
     const text = !result?.structured_output && typeof result?.result === 'string' ? result.result.slice(0, 400) : '';
-    throw new Error(`agent failed closed: ${[result?.subtype || 'missing result', errors, text].filter(Boolean).join(': ')}`);
+    throw Object.assign(
+      new Error(`agent failed closed: ${[result?.subtype || 'missing result', errors, text].filter(Boolean).join(': ')}`),
+      // D1: `errors` is SDK/transport text; the message may quote the model's
+      // own output (`result.result`), which untrusted review content can shape.
+      // The model-availability classifier consults sdkErrors only, never the
+      // message, so prose cannot fabricate a fallback fallthrough.
+      { sdkErrors: errors },
+    );
   }
   return result.structured_output;
 }
@@ -307,6 +314,12 @@ async function runStructured({ model, prompt, schema, budget }) {
 // violation or any other error never falls through to another model.
 const MODEL_UNAVAILABLE = /not a valid model|no endpoints|model_not_found|no such model|model not found/i;
 export function isModelUnavailableError(error) {
+  // D1: unavailability is classified ONLY from SDK/transport error text. A
+  // fail-closed error carries the SDK's own error string in `sdkErrors` and may
+  // also quote untrusted assistant prose in its message — test only sdkErrors
+  // there. Errors thrown by the transport itself (an OpenRouter HTTP 400/404)
+  // carry no sdkErrors, so their provider message remains the source.
+  if (typeof error?.sdkErrors === 'string') return MODEL_UNAVAILABLE.test(error.sdkErrors);
   return MODEL_UNAVAILABLE.test(String(error?.message ?? ''));
 }
 
@@ -338,6 +351,13 @@ export async function runGate({ prompt, schema, budget = 4 }) { // Claude-equiva
     const modelPrompt = model === GATE_MODEL ? prompt : prompt.split(GATE_MODEL).join(model);
     try {
       const raw = await runStructured({ model, prompt: modelPrompt, schema, budget });
+      // D3: model is trusted provenance, not LLM self-report. The verdict records
+      // the id this code actually called; a judge that misreports itself is
+      // ignored (logged), never recorded.
+      if (raw && typeof raw === 'object' && 'model' in raw) {
+        if (raw.model !== model) console.error(`gate verdict model self-report mismatch: verdict said ${JSON.stringify(raw.model ?? null)}; recording actual judge ${model}`);
+        raw.model = model;
+      }
       if (model !== GATE_MODEL) console.error(`gate model fallback: ${GATE_MODEL} was unavailable; judged by ${model}`);
       return raw;
     } catch (error) {

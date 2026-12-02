@@ -225,12 +225,15 @@ export function sourceWarnings(stderr) {
 
 export function parseJson(text) { return JSON.parse(text.trim()); }
 export function gateDiagnostic(result) {
-  if (![1, 2].includes(result.code) || typeof result.stdout !== 'string' || Buffer.byteLength(result.stdout) > 32768) return {};
+  // Exit 0 is included: the success receipt carries the judging model (and D4
+  // judgedByFallback), so a silent judge downgrade stays visible in the log.
+  if (![0, 1, 2].includes(result.code) || typeof result.stdout !== 'string' || Buffer.byteLength(result.stdout) > 32768) return {};
   try {
     const receipt = parseJson(result.stdout);
     const message = diagnosticMessage(receipt.message);
     return { ...(typeof receipt.decision === 'string' && /^[a-z-]{1,40}$/.test(receipt.decision) ? { decision: receipt.decision } : {}),
       ...(typeof receipt.model === 'string' && /^[\w.-]{1,40}\/[\w.-]{1,60}$/.test(receipt.model) ? { model: receipt.model } : {}),
+      ...(receipt?.judgedByFallback === true ? { judgedByFallback: true } : {}),
       ...(message ? { message } : {}) };
   } catch { return {}; }
 }
@@ -302,16 +305,30 @@ function censusWords(census) {
 
 export function alertText(args, plain) {
   const generic = `${args.job} did not finish (${args.target}). Details are in the weekly report.\nRef: run ${args.slot}`;
+  // D4: the fallback-judge notice is a success-path alert — the generic
+  // "did not finish" line must never be used for it. With the formatter it
+  // renders through plainAlertText; without it, a one-liner still fires.
+  if (args.fallbackJudge && !plain) {
+    return `${args.job} on ${args.target} published via fallback judge ${args.fallbackJudge}.\nRef: run ${args.slot}`;
+  }
   if (!plain) return generic;
   // A partial map (missing export) or a throwing formatter must never drop the alert.
   try { return plainAlertText(args, plain) || generic; } catch { return generic; }
 }
 
-function plainAlertText({ job, target, slot, reason = null, codeSuggestion = false, holdCensus = null, holdWeek = null, stuckSubmissionId = null, exhaustedLabel = null }, plain) {
+function plainAlertText({ job, target, slot, reason = null, codeSuggestion = false, holdCensus = null, holdWeek = null, stuckSubmissionId = null, exhaustedLabel = null, fallbackJudge = null }, plain) {
   const stuck = Number.isSafeInteger(stuckSubmissionId) && stuckSubmissionId > 0;
   const { explain, jobName, siteName, slackBody, midSentence } = plain;
   const site = siteName(target);
   const ref = `run ${slot}`;
+  if (fallbackJudge) {
+    return slackBody({
+      what: `${jobName(job)} on ${site} published via fallback judge ${fallbackJudge}.`,
+      why: 'The primary gate model was unavailable, so a configured fallback model approved the publication.',
+      todo: 'Nothing to do. Check the gate model catalog if this repeats.',
+      link: plain.LINKS.digest, ref,
+    });
+  }
   if (exhaustedLabel) {
     const e = explain('backfill exhausted');
     const day = DATE_LABEL.test(exhaustedLabel) ? dayLabel(exhaustedLabel) : 'one October date';
@@ -334,10 +351,10 @@ function plainAlertText({ job, target, slot, reason = null, codeSuggestion = fal
   return slackBody({ what: `${jobName(job)} on ${site}: ${midSentence(e.title)}. ${e.cause}`, why: e.impact, todo: e.action, link: e.link, ref });
 }
 
-export async function alertFailure({ webhook, job, target, slot, reason = null, codeSuggestion = false, holdCensus = null, holdWeek = null, stuckSubmissionId = null, exhaustedLabel = null }, fetchImpl = fetch) {
+export async function alertFailure({ webhook, job, target, slot, reason = null, codeSuggestion = false, holdCensus = null, holdWeek = null, stuckSubmissionId = null, exhaustedLabel = null, fallbackJudge = null }, fetchImpl = fetch) {
   if (!webhook) return false;
   try {
-    const text = alertText({ job, target, slot, reason, codeSuggestion, holdCensus, holdWeek, stuckSubmissionId, exhaustedLabel }, await loadPlainEnglish());
+    const text = alertText({ job, target, slot, reason, codeSuggestion, holdCensus, holdWeek, stuckSubmissionId, exhaustedLabel, fallbackJudge }, await loadPlainEnglish());
     const response = await fetchImpl(webhook, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text }), signal: AbortSignal.timeout(10_000) });
     return response.ok;
   } catch { return false; }
@@ -413,7 +430,7 @@ export function runScopedEvidenceSource(category, log, execute = command) {
   return parseDiscoveryOutcome(result.stdout, category);
 }
 
-function discoverEvidence(evidence, category, target, log, allowSource = true) {
+function discoverEvidence(evidence, category, target, log, allowSource = true, notifications = null) {
   const key = evidence.discovery_key;
   const find = () => parseJson(cli(['lookup', '--idempotency-key', key, '--target', target]).stdout);
   let found = find();
@@ -431,7 +448,7 @@ function discoverEvidence(evidence, category, target, log, allowSource = true) {
   if (found.submissionId == null || found.kind !== 'business') throw new Error('discovery submission missing');
   const gateResult = gateEvidenceSubmission(found.submissionId, target,
     `runner:weekly-blog-evidence#${evidence.original_key.slice(-16)}`,
-    (args, allowExit) => cli(args, repo, allowExit), (event, details) => logLine(log, event, details));
+    (args, allowExit) => cli(args, repo, allowExit), (event, details) => logLine(log, event, details), notifications);
   if (gateResult.state !== 'smoked') return gateResult;
   const verifiedSlugs = liveBusinessSlugs(found.submissionId, target);
   return verifiedSlugs.length ? { state: 'smoked', submissionId: found.submissionId, verifiedSlugs } : { state: 'empty' };
@@ -650,7 +667,7 @@ function noPostError(diagnostic) {
   return error;
 }
 
-function submitAndGate(job, target, slot, log, extra = [], onSubmission = null) {
+function submitAndGate(job, target, slot, log, extra = [], onSubmission = null, notifications = null) {
   const kind = JOBS[job].kind;
   const identity = slotKey(job, target, slot);
   const actor = `runner:${job}#${slot}`;
@@ -660,12 +677,15 @@ function submitAndGate(job, target, slot, log, extra = [], onSubmission = null) 
   logLine(log, 'submission', { id });
   if (id == null) return { id: null, success: true };
   onSubmission?.(id);
-  return gate(id, target, actor, log);
+  return gate(id, target, actor, log, notifications);
 }
 
-function gate(id, target, actor, log) {
+function gate(id, target, actor, log, notifications = null) {
   const result = cli(['gate', '--submission', String(id), '--target', target, '--actor', actor], repo, [2, 3]);
-  logLine(log, 'gate', { id, exit: result.code, ...gateDiagnostic(result) });
+  const diagnostic = gateDiagnostic(result);
+  logLine(log, 'gate', { id, exit: result.code, ...diagnostic });
+  // D4: a fallback-approved publish is surfaced as a notification, never a block.
+  if (diagnostic.judgedByFallback && notifications) notifications.fallbackJudge ??= diagnostic.model;
   if (result.code === 2) throw new Error('gate blocked or rejected');
   if (result.code === 3) {
     const resume = cli(['deploy', '--target', target], repo, [3]);
@@ -678,12 +698,12 @@ function gate(id, target, actor, log) {
   return { id, success: true };
 }
 
-function lookup(job, target, slot, log) {
+function lookup(job, target, slot, log, notifications = null) {
   const found = parseJson(cli(['lookup', '--idempotency-key', slotKey(job, target, slot), '--target', target]).stdout);
   if (found.submissionId == null) return null;
   if (found.kind !== JOBS[job].kind) throw new Error('idempotency kind mismatch');
   logLine(log, 'resume', { id: found.submissionId });
-  return gate(found.submissionId, target, `runner:${job}#${slot}`, log);
+  return gate(found.submissionId, target, `runner:${job}#${slot}`, log, notifications);
 }
 
 function readJson(file) { return JSON.parse(fs.readFileSync(file, 'utf8')); }
@@ -731,7 +751,10 @@ function gateState(deps, target, id, actor) {
   // operational failures (e.g. a failed notification). Never let a later
   // `show` of the terminal state hide the original transport failure.
   const result = deps.cli(['gate', '--submission', String(id), '--target', target, '--actor', actor], [1, 2, 3]);
-  deps.log('gate', { id, exit: result.code, ...gateDiagnostic(result) });
+  const diagnostic = gateDiagnostic(result);
+  deps.log('gate', { id, exit: result.code, ...diagnostic });
+  // D4: surface a fallback-approved publish; the notification never blocks it.
+  if (diagnostic.judgedByFallback) deps.onFallbackJudge?.(diagnostic.model);
   if (result.code === 1) {
     let receipt;
     if (typeof result.stdout === 'string' && Buffer.byteLength(result.stdout) <= 8192) {
@@ -760,8 +783,8 @@ function gateState(deps, target, id, actor) {
 // Business discovery shares the cadence gate's bounded terminal-error receipt.
 // A durable, notified `error` closes this evidence attempt so another topic can
 // proceed; an operational exit 1 remains an error, never fabricated evidence.
-export function gateEvidenceSubmission(id, target, actor, cliCall, log = () => {}) {
-  const result = gateState({ cli: cliCall, log }, target, id, actor);
+export function gateEvidenceSubmission(id, target, actor, cliCall, log = () => {}, notifications = null) {
+  const result = gateState({ cli: cliCall, log, ...(notifications ? { onFallbackJudge: (model) => { notifications.fallbackJudge ??= model; } } : {}) }, target, id, actor);
   if (result.state === 'smoked') return { state: 'smoked' };
   if (result.state === 'published') return { state: 'pending' };
   if (['rejected', 'blocked', 'error'].includes(result.state)) return { state: 'empty' };
@@ -1799,7 +1822,8 @@ export function claimWeeklyInventoryDiscovery(root, target, week) {
   return true;
 }
 
-async function cadenceDeps(job, target, slot, log) {
+async function cadenceDeps(job, target, slot, log, notifications = null) {
+  const onFallbackJudge = notifications ? (model) => { notifications.fallbackJudge ??= model; } : null;
   return {
     repo, stateRoot, modules: await trustedModules(repo), now: () => new Date(), alertsEnabled: Boolean(process.env.SLACK_WEBHOOK_URL),
     cadenceStartWeek: process.env.CADENCE_START_ISO_WEEK,
@@ -1808,15 +1832,16 @@ async function cadenceDeps(job, target, slot, log) {
     exportSnapshot: () => exportSnapshot(target, log),
     generate: (title) => generator('weekly-blog', slot, { title }, false, log),
     source: (script, args) => source(script, args, job, log),
+    ...(onFallbackJudge ? { onFallbackJudge } : {}),
     replenish: (week) => {
       const refillSlot = `${week.replaceAll('-', '')}-inventory`;
-      const prior = lookup('topic-discovery', target, refillSlot, log);
+      const prior = lookup('topic-discovery', target, refillSlot, log, notifications);
       if (prior) return prior;
       if (!claimWeeklyInventoryDiscovery(stateRoot, target, week)) return { noChanges: true, reason: 'weekly-discovery-already-attempted' };
       source('scripts/automation/topic-queue.mjs', ['discover'], 'topic-discovery', log);
-      return submitAndGate('topic-discovery', target, refillSlot, log);
+      return submitAndGate('topic-discovery', target, refillSlot, log, [], null, notifications);
     },
-    discoverEvidence: (evidence, category, allowSource) => discoverEvidence(evidence, category, target, log, allowSource),
+    discoverEvidence: (evidence, category, allowSource) => discoverEvidence(evidence, category, target, log, allowSource, notifications),
     evidenceLive: (submissionId) => liveBusinessSlugs(submissionId, target),
   };
 }
@@ -1942,14 +1967,14 @@ async function runJob(job, target, slot, request, log, notifications = {}) {
     if (resumed.code === 3) throw new Error('publish or propagation pending');
     return { id: null };
   }
-  if (job === 'weekly-roundup') return runWeeklyRoundup({ target, slot, request, deps: await cadenceDeps(job, target, slot, log) });
+  if (job === 'weekly-roundup') return runWeeklyRoundup({ target, slot, request, deps: await cadenceDeps(job, target, slot, log, notifications) });
   if (job === 'october-blog-backfill') {
-    const deps = await cadenceDeps('weekly-blog', target, slot, log);
+    const deps = await cadenceDeps('weekly-blog', target, slot, log, notifications);
     deps.onBackfillExhausted = (label) => (notifications.backfillExhausted ??= []).push(label);
     return runOctoberBackfill({ target, slot, request, deps });
   }
   if (job === 'weekly-blog') {
-    if (!request.dryRun) return runWeeklyBlog({ target, slot, request, deps: await cadenceDeps(job, target, slot, log) });
+    if (!request.dryRun) return runWeeklyBlog({ target, slot, request, deps: await cadenceDeps(job, target, slot, log, notifications) });
     cli(['export', '--root', '.', '--target', target]);
     logLine(log, 'export');
     const changed = generator(job, slot, request.topic ? { title: request.topic } : null, true, log, notifications);
@@ -1963,17 +1988,17 @@ async function runJob(job, target, slot, request, log, notifications = {}) {
     } catch { logLine(log, 'growth-ledger-failed', { reason: 'measurement unavailable; discovery continues' }); }
   }
   if (job === 'seo-improvements') return runRefresh(target, slot, request, log, notifications);
-  const previous = job === 'news' && request.dryRun ? null : lookup(job, target, slot, log);
+  const previous = job === 'news' && request.dryRun ? null : lookup(job, target, slot, log, notifications);
   if (previous) return previous;
   cli(['export', '--root', '.', '--target', target]);
   logLine(log, 'export');
   if (job === 'topic-discovery') {
     source('scripts/automation/topic-queue.mjs', ['discover'], job, log);
-    return submitAndGate(job, target, slot, log);
+    return submitAndGate(job, target, slot, log, [], null, notifications);
   }
   if (job === 'discover-businesses') {
     source('scripts/discover-businesses.mjs', ['--max=15'], job, log);
-    const result = submitAndGate(job, target, slot, log);
+    const result = submitAndGate(job, target, slot, log, [], null, notifications);
     cli(['stats', '--alert', '--target', target]);
     return result;
   }
@@ -1983,7 +2008,7 @@ async function runJob(job, target, slot, request, log, notifications = {}) {
     if (!request.dryRun) {
       const pending = parseJson(cli(['list', '--submissions', '--kind', 'news', '--state', 'open,gating', '--target', target]).stdout);
       if (pending.length) {
-        for (const item of pending) gate(item.id, target, `runner:news#${slot}`, log);
+        for (const item of pending) gate(item.id, target, `runner:news#${slot}`, log, notifications);
         return { resumed: pending.length };
       }
       // Query only incomplete propagation, not every historical published row.
@@ -2024,7 +2049,7 @@ async function runJob(job, target, slot, request, log, notifications = {}) {
         fs.copyFileSync(path.join(repo, 'data', 'posts.json'), postsPath);
       } else throw new Error('news post artifact missing; manual recovery required');
     }
-    return submitAndGate(job, target, slot, log, ['--news-out', publish]);
+    return submitAndGate(job, target, slot, log, ['--news-out', publish], null, notifications);
   }
   throw new Error('unknown job');
 }
@@ -2085,6 +2110,12 @@ export async function main(argv = process.argv.slice(2)) {
     if (notifications.codeSuggestion) {
       const alerted = await alertFailure({ webhook: process.env.SLACK_WEBHOOK_URL, job, target, slot, codeSuggestion: true });
       logLine(log, alerted ? 'seo-code-suggestion-notified' : 'seo-code-suggestion-alert-failed');
+    }
+    if (notifications.fallbackJudge) {
+      // D4: a fallback-approved publish is reported through the same webhook
+      // path as the runner's other alerts; it never blocks the publication.
+      const alerted = await alertFailure({ webhook: process.env.SLACK_WEBHOOK_URL, job, target, slot, fallbackJudge: notifications.fallbackJudge });
+      logLine(log, alerted ? 'fallback-judge-notified' : 'fallback-judge-alert-failed', { model: notifications.fallbackJudge });
     }
   }
 }
