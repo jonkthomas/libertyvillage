@@ -60,7 +60,7 @@ export function evaluateHealth({ now, state, snapshot, runs = [], error = null, 
     check(job.job, 'terminal', last, job.period === 'daily' ? 26 * HOUR : 8 * 24 * HOUR, mode);
   }
   const fixer = snapshot.fixer;
-  check('ops-fixer', 'sweep', fixer.lastUsefulAt, 26 * HOUR, 'enabled', !time(fixer.lastUsefulAt) ? 'receipt-missing' : null);
+  check('ops-fixer', 'sweep', fixer.lastUsefulAt, 26 * HOUR, 'enabled', fixer.status === 'failure' ? 'receipt-malformed' : !time(fixer.lastUsefulAt) ? 'receipt-missing' : null);
   for (const [job, stage] of [['digest-producer', 'producer'], ['digest-delivery', 'delivery'], ['digest-ingest', 'ingest'], ['digest-agent', 'agent'], ['digest-publisher', 'publisher']]) {
     const rows = snapshot.stages.filter((r) => r.target === target && r.job === job && r.stage === stage && time(r.at) && ['success', 'failure'].includes(r.status));
     const latest = rows.sort((a,b) => Date.parse(b.at) - Date.parse(a.at))[0];

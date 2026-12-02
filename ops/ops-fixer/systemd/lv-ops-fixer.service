@@ -7,7 +7,7 @@ After=network-online.target
 Type=oneshot
 # Root only to read the 0700 runner logs and `systemctl start` the runner's own
 # units (the exact units its timers start). Only a separate notifier env is loaded.
-EnvironmentFile=/etc/lv-ops-fixer-notifier.env
+EnvironmentFile=-/etc/lv-ops-fixer-notifier.env
 ExecStart=/usr/local/bin/node /opt/lv-ops-fixer/ops-fixer/fixer.mjs --apply
 TimeoutStartSec=5min
 UMask=0027

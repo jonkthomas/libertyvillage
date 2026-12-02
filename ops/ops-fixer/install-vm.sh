@@ -32,8 +32,15 @@ fi
 # Copy every module the fixer imports (static closure), not a hand-kept list.
 files=$(node "$SRC/ops-fixer/closure.mjs")
 [[ -n "$files" ]] || { echo 'empty module closure' >&2; exit 1; }
+# Validate the complete source closure and read-only plan before changing the
+# installed code or units. A failed preflight leaves the current install intact.
 while IFS= read -r rel; do
   node --check "$SRC/$rel"
+done <<< "$files"
+if [[ $code_only == false ]]; then
+  node "$SRC/ops-fixer/fixer.mjs" >/dev/null
+fi
+while IFS= read -r rel; do
   install -d -m 0755 "$DEST/$(dirname "$rel")"
   install -m 0644 "$SRC/$rel" "$DEST/$rel"
 done <<< "$files"
@@ -42,7 +49,5 @@ install -d -m 0750 /var/lib/lv-ops-fixer
 node "$DEST/ops-fixer/fixer.mjs" --baseline
 install -m 0644 "$SRC/ops-fixer/systemd/lv-ops-fixer.service" "$SRC/ops-fixer/systemd/lv-ops-fixer.timer" /etc/systemd/system/
 systemctl daemon-reload
-# Prove the installed tree loads (dry run: plans only, writes and starts nothing).
-node "$DEST/ops-fixer/fixer.mjs" >/dev/null
 echo "installed. Dry run: node $DEST/ops-fixer/fixer.mjs"
 echo "timer state unchanged: $(systemctl is-enabled lv-ops-fixer.timer 2>&1 || true)"

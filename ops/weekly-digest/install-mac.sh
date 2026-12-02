@@ -13,10 +13,8 @@ SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 INSTALL_DIR="$HOME/.local/share/lv-weekly-digest"
 VAULT="$HOME/Desktop/important-coding-projects/claude-config/secrets/pi-tool-vault.env"
 NODE_BIN="$HOME/.hermes/node/bin/node"
-MEMGUARD="$HOME/.pi/agent/bin/memguard"
 
 [ -x "$NODE_BIN" ] || { echo "FATAL: node not found at $NODE_BIN" >&2; exit 1; }
-[ -x "$MEMGUARD" ] || { echo 'FATAL: memguard missing' >&2; exit 1; }
 # Independent Mac route, provisioned separately from the VM runner. Fail before
 # changing either schedule; never copy a runner webhook by assumption.
 "$NODE_BIN" --input-type=module - "$SRC_DIR" "$INSTALL_DIR/mac-notifier.env" <<'JS'
@@ -56,7 +54,7 @@ fi
 
 # 3. Templated plist -> LaunchAgents.
 for label in "$PLIST_LABEL" com.jonkthomas.lv-daily-health; do
-sed -e "s|__NODE__|$NODE_BIN|g" -e "s|__MEMGUARD__|$MEMGUARD|g" -e "s|__INSTALL_DIR__|$INSTALL_DIR|g" -e "s|__HOME__|$HOME|g" \
+sed -e "s|__NODE__|$NODE_BIN|g" -e "s|__INSTALL_DIR__|$INSTALL_DIR|g" -e "s|__HOME__|$HOME|g" \
   "$SRC_DIR/$label.plist" > "$HOME/Library/LaunchAgents/$label.plist"
 
 # 4. (Re)load; bootstrap can hit a known race right after bootout — retry once.

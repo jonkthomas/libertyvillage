@@ -12,6 +12,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   trailingWindow, gscWeeks, parseRuns, postedFromSitemap, buildModel, slackMessage, lastCompletedIsoWeek,
 } from './lib/digest.mjs';
@@ -82,7 +83,8 @@ async function main() {
   const notes = [];
   loadVault(notes);
   const now = new Date(opt('--date', new Date().toISOString()));
-  const outDir = opt('--out-dir', DEFAULT_OUT);
+  const outDir = opt('--out-dir', null) ?? (dryRun
+    ? fs.mkdtempSync(path.join(os.tmpdir(), 'lv-digest-dry-run-')) : DEFAULT_OUT);
   const baseUrl = (opt('--base-url', DEFAULT_BASE)).replace(/\/$/, '');
 
   const window = trailingWindow(now);
@@ -216,4 +218,6 @@ fi`, { timeoutMs: 60_000 });
   return slackOk && pushOk && output !== null ? 0 : 1;
 }
 
-main().then((code) => process.exit(code), (e) => { console.error(e); process.exit(2); });
+if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))) {
+  main().then((code) => process.exit(code), (e) => { console.error(e); process.exit(2); });
+}

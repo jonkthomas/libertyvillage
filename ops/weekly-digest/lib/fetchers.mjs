@@ -73,7 +73,8 @@ def read(file):
 def rows(file):
  if not os.path.exists(file): return []
  with open(file) as f: return [json.loads(line) for line in f if line.strip()]
-fixer=read('/var/lib/lv-ops-fixer/last-useful-sweep.json')
+try: fixer=read('/var/lib/lv-ops-fixer/last-useful-sweep.json')
+except FileNotFoundError: fixer={}
 stages=rows('/var/lib/lv-digest/receipts.jsonl')+rows('/var/lib/lv-digest-publisher/receipts.jsonl')+rows('/var/lib/lv-digest-notifier/receipts.jsonl')
 incidents=[]
 for file in ['/var/lib/lv-ops-fixer/incidents.json','/var/lib/lv-digest-notifier/incidents.json','/var/lib/lv-runner/incidents.json']:

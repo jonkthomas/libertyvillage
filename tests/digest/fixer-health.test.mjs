@@ -75,23 +75,47 @@ test('baseline prevents a retroactive flood; disabled/backfill/hold remain expli
   assert.equal(JSON.parse(fs.readFileSync(path.join(recent, 'last-useful-sweep.json'))).mode, 'busy');
 });
 
-test('missing/malformed log roots never advance the useful-sweep receipt', async () => {
+test('missing/malformed input fails health without advancing the useful-sweep timestamp', async () => {
   const stateDir = fixture();
   const receipt = path.join(stateDir, 'last-useful-sweep.json');
   fs.writeFileSync(receipt, JSON.stringify({ version: 1, lastUsefulAt: BASE, status: 'success', mode: 'active' }));
-  const before = fs.readFileSync(receipt, 'utf8');
   const deps = dependencies();
   deps.runs = () => readRuns(path.join(stateDir, 'missing'), NOW);
-  await assert.rejects(runSweep({ apply: true, stateDir, deps }), /ENOENT/);
+  const missing = await runSweep({ apply: true, stateDir, deps });
+  assert.equal(missing.healthOk, false); assert.equal(missing.observation.readErrors, 1);
   const logs = path.join(stateDir, 'logs'); fs.mkdirSync(logs);
   fs.writeFileSync(path.join(logs, 'broken.jsonl'), 'broken');
   deps.runs = () => readRuns(logs, NOW);
-  await assert.rejects(runSweep({ apply: true, stateDir, deps }), /malformed/);
+  assert.equal((await runSweep({ apply: true, stateDir, deps })).healthOk, false);
   deps.runs = () => [news(NOW, { endedAt: null })];
-  await assert.rejects(runSweep({ apply: true, stateDir, deps }), /assessment unavailable or malformed/);
+  assert.equal((await runSweep({ apply: true, stateDir, deps })).healthOk, false);
   deps.runs = () => [news('2026-12-04T00:00:00.000Z')];
-  await assert.rejects(runSweep({ apply: true, stateDir, deps }), /assessment unavailable or malformed/);
-  assert.equal(fs.readFileSync(receipt, 'utf8'), before);
+  assert.equal((await runSweep({ apply: true, stateDir, deps })).healthOk, false);
+  const after = JSON.parse(fs.readFileSync(receipt, 'utf8'));
+  assert.equal(after.lastUsefulAt, BASE); assert.equal(after.status, 'failure');
+  assert.equal(after.malformedCount, 1);
+});
+
+test('a truncated staging sibling does not veto a valid bounded production recovery', async () => {
+  const stateDir = fixture(), logs = path.join(stateDir, 'logs'); fs.mkdirSync(logs);
+  const receipt = path.join(stateDir, 'last-useful-sweep.json');
+  fs.writeFileSync(receipt, JSON.stringify({ version: 1, lastUsefulAt: BASE, status: 'success' }));
+  fs.writeFileSync(path.join(logs, 'weekly-blog-production-slot.jsonl'), [
+    {event:'start',at:NOW,job:'weekly-blog',target:'production',slot:'slot'},
+    {event:'failure',at:NOW,error:'cli-network'},
+  ].map(JSON.stringify).join('\n'));
+  fs.writeFileSync(path.join(logs, 'news-staging-sibling.jsonl'), JSON.stringify({event:'start',at:NOW,job:'news',target:'staging',slot:'sibling'}) + '\n{"event":');
+  const runs = readRuns(logs, NOW);
+  assert.equal(runs.length, 2); assert.equal(runs.diagnostics.badLines, 1);
+  const starts = [], deps = dependencies({runs,enabled:['weekly-blog']});
+  deps.start = (unit) => { starts.push(unit); return {status:0}; };
+  const result = await runSweep({apply:true,stateDir,deps});
+  assert.equal(result.act.result, 'started');
+  assert.deepEqual(starts, ['lv-runner@weekly-blog:production:scheduled.service']);
+  assert.equal(result.healthOk, false);
+  const healthReceipt = JSON.parse(fs.readFileSync(receipt, 'utf8'));
+  assert.equal(healthReceipt.lastUsefulAt, BASE); assert.equal(healthReceipt.status, 'failure');
+  assert.equal(healthReceipt.malformedCount, 1); assert.equal(healthReceipt.badLines, 1);
 });
 
 test('17 healthy news no-post terminals reset liveness with zero same-day webhook messages', async (t) => {

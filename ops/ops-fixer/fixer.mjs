@@ -22,29 +22,32 @@ export const STATE_DIR = '/var/lib/lv-ops-fixer';
 const HOLD = '/etc/lv-runner.hold';
 const MAX_LOG_BYTES = 2 * 1024 * 1024;
 
-/** Parsed runner runs whose log changed in the last `days` days. */
+/** Recovery tolerates stray/torn input; health separately consumes safe counts. */
 export function readRuns(logRoot, now, days = 10) {
   if (!Number.isFinite(Date.parse(now)) || !Number.isFinite(days) || days < 0) throw new Error('invalid log window');
-  const names = fs.readdirSync(logRoot).filter((f) => f.endsWith('.jsonl'));
-  const since = Date.parse(now) - days * 86_400_000;
+  const diagnostics = { malformedCount: 0, badLines: 0, skippedFiles: 0, readErrors: 0 };
   const runs = [];
+  Object.defineProperty(runs, 'diagnostics', { value: diagnostics });
+  let names;
+  try { names = fs.readdirSync(logRoot).filter((f) => f.endsWith('.jsonl')); }
+  catch { diagnostics.readErrors++; return runs; }
+  const since = Date.parse(now) - days * 86_400_000;
   for (const name of names) {
     const file = path.join(logRoot, name);
-    const stat = fs.lstatSync(file);
-    if (stat.mtimeMs < since) continue;
-    if (!stat.isFile() || stat.size > MAX_LOG_BYTES) throw new Error('runner receipt unreadable or too large');
-    const text = fs.readFileSync(file, 'utf8');
-    const run = parseRun(name, text);
-    if (!run || run.badLines || !Number.isFinite(Date.parse(run.startedAt))) throw new Error('malformed runner receipt');
-    run.incidentReceipts = text.split('\n').flatMap((line) => {
-      if (!line.trim()) return [];
-      const event = JSON.parse(line);
-      if (event.event !== 'incident-receipt') return [];
-      const receipt = event.incident ?? event;
-      try { incidentKey(receipt); } catch { return []; }
-      return ['sent', 'unsent', 'unknown'].includes(receipt.status) ? [receipt] : [];
-    });
-    runs.push(run);
+    try {
+      const stat = fs.lstatSync(file);
+      if (stat.mtimeMs < since) continue;
+      if (!stat.isFile() || stat.size > MAX_LOG_BYTES) {
+        diagnostics.skippedFiles++; diagnostics.malformedCount++; continue;
+      }
+      const run = parseRun(name, fs.readFileSync(file, 'utf8'));
+      diagnostics.badLines += run?.badLines ?? 0;
+      diagnostics.malformedCount += run?.badLines ?? 0;
+      if (!run || !Number.isFinite(Date.parse(run.startedAt))) {
+        diagnostics.skippedFiles++; diagnostics.malformedCount++; continue;
+      }
+      runs.push(run);
+    } catch { diagnostics.readErrors++; diagnostics.skippedFiles++; }
   }
   return runs;
 }
@@ -67,19 +70,25 @@ function systemctl(args, run = spawnSync) {
 }
 
 /** Production jobs whose timer is enabled, from `systemctl is-enabled lv-runner-<job>.timer`. */
-export function enabledJobs(jobs, run = spawnSync, strict = false) {
+export function enabledJobs(jobs, run = spawnSync, strict = false, diagnostics = {}) {
   return jobs.filter((job) => {
     const result = systemctl(['is-enabled', `lv-runner-${job}.timer`], run);
     const status = result.stdout.trim() || (result.status === 4 ? 'not-found' : '');
-    if (strict && !['enabled', 'enabled-runtime', 'disabled', 'masked', 'masked-runtime', 'static', 'indirect', 'not-found', 'linked', 'linked-runtime', 'alias', 'generated', 'transient'].includes(status)) throw new Error('timer state unavailable');
+    if (!['enabled', 'enabled-runtime', 'disabled', 'masked', 'masked-runtime', 'static', 'indirect', 'not-found', 'linked', 'linked-runtime', 'alias', 'generated', 'transient'].includes(status)) {
+      diagnostics.readErrors = (diagnostics.readErrors ?? 0) + 1;
+      if (strict) throw new Error('timer state unavailable');
+    }
     return status === 'enabled' || status === 'enabled-runtime';
   });
 }
 
 /** Any lv-runner@ unit active, activating or queued right now. */
-export function runnerBusy(run = spawnSync, strict = false) {
+export function runnerBusy(run = spawnSync, strict = false, diagnostics = {}) {
   const out = systemctl(['list-units', '--all', '--plain', '--no-legend', '--no-pager', '--state=active,activating,deactivating', 'lv-runner@*'], run);
-  if (strict && out.status !== 0) throw new Error('runner state unavailable');
+  if (out.status !== 0) {
+    diagnostics.readErrors = (diagnostics.readErrors ?? 0) + 1;
+    if (strict) throw new Error('runner state unavailable');
+  }
   return out.status !== 0 || out.stdout.trim().length > 0;
 }
 
@@ -180,29 +189,48 @@ export async function notifyFixer({ stateDir, now, records = [], history = [], r
 /** Full assessed sweep; delivery failure never resets action/retry budgets. */
 export async function runSweep({ apply = false, stateDir, deps, webhook, deliver, receipts = [] }) {
   const now = deps.now();
-  const runs = deps.runs(), history = deps.history(), enabled = deps.enabledJobs(), held = deps.held(), busy = deps.busy();
+  const diagnostics = { malformedCount: 0, badLines: 0, skippedFiles: 0, readErrors: 0 };
+  const read = (fn, fallback) => {
+    try { return fn(); } catch { diagnostics.readErrors++; return fallback; }
+  };
+  const runs = read(() => deps.runs(), []), history = deps.history();
+  const enabled = read(() => deps.enabledJobs(), []), held = read(() => deps.held(), true), busy = read(() => deps.busy(), true);
+  for (const source of [runs.diagnostics, deps.diagnostics?.()]) {
+    for (const key of Object.keys(diagnostics)) diagnostics[key] += source?.[key] ?? 0;
+  }
+  // Health evidence must not veto the pre-existing bounded recovery policy.
+  // History reads remain strict: losing them could reset a recovery budget.
+  const result = runPass({ apply, logFile: path.join(stateDir, 'actions.jsonl'),
+    deps: { ...deps, now: () => now, runs: () => runs, history: () => history, enabledJobs: () => enabled, held: () => held, busy: () => busy } });
+  if (!apply) return { ...result, observation: diagnostics };
   let health = null;
-  if (apply) {
-    const file = path.join(stateDir, 'health.json');
-    if (!fs.existsSync(file)) throw new Error('fixer installation baseline missing');
-    const state = readState(file);
+  const file = path.join(stateDir, 'health.json');
+  const state = readState(file);
+  if (state.installedAt) {
     health = evaluateHealth({ now, state, runs, snapshot: { version: 1, observedAt: now, held,
       jobs: TIMER_JOBS.map((job) => ({ job, period: job === 'news' ? 'daily' : 'weekly',
         mode: job === 'october-blog-backfill' ? 'backfill' : enabled.includes(job) ? 'enabled' : 'disabled' })),
       stages: [], fixer: { lastUsefulAt: now }, incidents: [] } });
-    if (!health.observerOk) throw new Error('runner assessment unavailable or malformed');
     // This VM observer owns job terminals; digest stages are observed on the Mac.
     health.incidents = health.incidents.filter((r) => r.stage === 'terminal');
     health.state.monitors = Object.fromEntries(Object.entries(health.state.monitors).filter(([name]) => name.endsWith('/terminal')));
   }
-  const result = runPass({ apply, logFile: path.join(stateDir, 'actions.jsonl'),
-    deps: { ...deps, now: () => now, runs: () => runs, history: () => history, enabledJobs: () => enabled, held: () => held, busy: () => busy } });
-  if (!apply) return result;
-  writeState(path.join(stateDir, 'health.json'), health.state);
-  writeState(path.join(stateDir, 'last-useful-sweep.json'), { version: 1, lastUsefulAt: now, status: 'success', mode: held ? 'hold' : busy ? 'busy' : 'active' });
-  const notifications = await notifyFixer({ stateDir, now, runs, history, records: result.records, incidents: health.incidents, receipts,
-    installedAt: health.state.installedAt, activeTerminals: health.incidents.map(incidentKey), webhook, deliver });
-  return { ...result, notifications, health: health.labels.filter((r) => r.stage === 'terminal') };
+  // Include semantic failures (missing/future terminal fields) in the receipt,
+  // even for injected runs without readRuns' file/line diagnostics.
+  if (health && !health.observerOk && diagnostics.malformedCount === 0) diagnostics.malformedCount++;
+  const healthOk = Boolean(health?.observerOk) && diagnostics.malformedCount === 0 && diagnostics.readErrors === 0;
+  const usefulFile = path.join(stateDir, 'last-useful-sweep.json');
+  let previous = {};
+  try { previous = JSON.parse(fs.readFileSync(usefulFile, 'utf8')); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  if (healthOk) writeState(file, health.state);
+  writeState(usefulFile, { version: 1, lastUsefulAt: healthOk ? now : previous.lastUsefulAt ?? null,
+    checkedAt: now, status: healthOk ? 'success' : 'failure',
+    ...(!healthOk ? { code: diagnostics.malformedCount ? 'receipt-malformed' : 'observer-unavailable' } : {}),
+    mode: held ? 'hold' : busy ? 'busy' : 'active', ...diagnostics });
+  const notifications = await notifyFixer({ stateDir, now, runs, history, records: result.records, incidents: healthOk ? health.incidents : [], receipts,
+    installedAt: state.installedAt ?? now, activeTerminals: healthOk ? health.incidents.map(incidentKey) : null, webhook, deliver });
+  return { ...result, notifications, healthOk, observation: diagnostics, health: health?.labels.filter((r) => r.stage === 'terminal') ?? [] };
 }
 
 async function main(argv = process.argv.slice(2)) {
@@ -222,21 +250,24 @@ async function main(argv = process.argv.slice(2)) {
   }
   const logFile = path.join(opts.stateDir, 'actions.jsonl');
   if (opts.apply) fs.mkdirSync(opts.stateDir, { recursive: true, mode: 0o750 });
+  const diagnostics = {};
   const result = await runSweep({
     apply: opts.apply, stateDir: opts.stateDir,
     deps: {
       now: () => new Date().toISOString(),
       runs: () => readRuns(opts.logRoot, new Date().toISOString()),
       history: () => readHistory(logFile),
-      enabledJobs: () => enabledJobs(TIMER_JOBS, spawnSync, opts.apply),
+      enabledJobs: () => enabledJobs(TIMER_JOBS, spawnSync, false, diagnostics),
       held: () => fs.existsSync(HOLD),
-      busy: () => runnerBusy(spawnSync, opts.apply),
+      busy: () => runnerBusy(spawnSync, false, diagnostics),
+      diagnostics: () => diagnostics,
       start: (unit) => systemctl(['start', '--no-block', unit]),
     },
   });
   console.log(JSON.stringify({ dryRun: result.dryRun, skipped: result.skipped ?? null, records: result.records,
-    ...(result.notifications ? { notifications: result.notifications.results, health: result.health } : {}) }, null, 1));
-  if (result.notifications && !result.notifications.ok) process.exitCode = 1;
+    observation: result.observation,
+    ...(result.notifications ? { notifications: result.notifications.results, health: result.health, healthOk: result.healthOk } : {}) }, null, 1));
+  if (result.healthOk === false || (result.notifications && !result.notifications.ok)) process.exitCode = 1;
 }
 
 // realpath: a symlinked install path (e.g. macOS /var -> /private/var) must still run main.

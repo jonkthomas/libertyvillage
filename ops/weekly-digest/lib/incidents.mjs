@@ -2,6 +2,51 @@
 // response body or private diagnostic. An ambiguous send is never auto-retried.
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+
+// A primary request plus Hermes fallback fits in 195s. After 200s a crashed
+// owner cannot indefinitely block unrelated incidents in the same journal.
+export const MAX_DELIVERY_LOCK_MS = 200_000;
+function acquireDeliveryLock(lock) {
+  const token = randomUUID();
+  const ownerFile = path.join(lock, 'owner.json');
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      fs.mkdirSync(lock, { mode: 0o700 });
+      fs.writeFileSync(ownerFile, JSON.stringify({ pid: process.pid, token }), { mode: 0o600 });
+      return () => {
+        try {
+          if (JSON.parse(fs.readFileSync(ownerFile, 'utf8')).token !== token) return;
+          fs.unlinkSync(ownerFile);
+          fs.rmdirSync(lock);
+        } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      };
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      let stat, owner;
+      try {
+        stat = fs.lstatSync(lock);
+        try { owner = JSON.parse(fs.readFileSync(ownerFile, 'utf8')); } catch { /* legacy or torn lock: expire by age */ }
+      } catch (error) { if (error.code === 'ENOENT') continue; throw error; }
+      if (!stat.isDirectory() || stat.isSymbolicLink()) return null;
+      let dead = false;
+      if (Number.isSafeInteger(owner?.pid) && owner.pid > 0) {
+        try { process.kill(owner.pid, 0); } catch (error) { dead = error.code === 'ESRCH'; }
+      }
+      if (!dead && Date.now() - stat.mtimeMs <= MAX_DELIVERY_LOCK_MS) return null;
+      // Rename the abandoned directory before releasing it; a former owner's
+      // finally block cannot remove a replacement lease with a different token.
+      const expired = `${lock}.${token}.expired`;
+      try {
+        if (fs.lstatSync(lock).ino !== stat.ino) continue;
+        fs.renameSync(lock, expired);
+        try { fs.unlinkSync(path.join(expired, 'owner.json')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+        fs.rmdirSync(expired);
+      } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    }
+  }
+  return null;
+}
 
 export const SAFE_CODES = new Set(['terminal-overdue', 'fixer-overdue', 'observer-unavailable', 'receipt-malformed', 'receipt-missing', 'technical-failure', 'delivery-failed', 'agent-failed', 'publisher-failed', 'low-supply']);
 const label = (v) => typeof v === 'string' && /^[A-Za-z0-9_.:+-]{1,160}$/.test(v);
@@ -33,8 +78,8 @@ export async function deliverIncident({ incident, stateFile, webhook, hermes, no
   const key = incidentKey(incident);
   fs.mkdirSync(path.dirname(stateFile), { recursive: true, mode: 0o700 });
   const lock = `${stateFile}.lock`;
-  try { fs.mkdirSync(lock, { mode: 0o700 }); }
-  catch (error) { if (error.code === 'EEXIST') return { status: 'unknown', code: 'delivery-in-progress' }; throw error; }
+  const release = acquireDeliveryLock(lock);
+  if (!release) return { status: 'unknown', code: 'delivery-in-progress' };
   try {
     const state = readState(stateFile);
     const prior = state.incidents[key];
@@ -76,5 +121,5 @@ export async function deliverIncident({ incident, stateFile, webhook, hermes, no
       return persist('unknown', 'hermes');
     }
     return persist('unsent');
-  } finally { fs.rmdirSync(lock); }
+  } finally { release(); }
 }
