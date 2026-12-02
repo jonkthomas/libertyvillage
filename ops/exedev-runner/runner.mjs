@@ -329,7 +329,8 @@ export function summarizeNewsDecision(result, discovery = null) {
 export const trustedEnv = (env) => childEnv(env, [...BASE_ENV, ...DB_ENV, 'OPENROUTER_API_KEY']);
 export const refreshCommandEnv = (env, args) => ({ ...trustedEnv(env),
   ...(args[0] === 'refresh' && args[1] === 'submit' ? childEnv(env, ['DEEPSEEK_API_KEY']) : {}) });
-export const sourceEnv = (env, job) => childEnv(env, [...BASE_ENV, ...(SOURCE_ENV[job] ?? [])]);
+export const sourceEnv = (env, job) => ({ ...childEnv(env, [...BASE_ENV, ...(SOURCE_ENV[job] ?? [])]),
+  ...(job === 'weekly-roundup' && env.CONTENT_TARGET ? { ROUNDUP_SOURCE_TARGET: env.CONTENT_TARGET } : {}) });
 // The root-owned generator helper's environment (it adds nothing secret itself).
 export const generatorEnv = (env) => childEnv(env, ['PATH', 'HOME', 'LANG', 'TZ']);
 
@@ -1761,6 +1762,9 @@ const isIsoInstant = (value) => typeof value === 'string' && Number.isFinite(Dat
 const ROUNDUP_V2_RUN = 'scripts/news-pilot/roundup-v2-run.mjs';
 const ROUNDUP_IG_REFETCH = 'scripts/news-pilot/ig-refetch.mjs';
 const ROUNDUP_MIN_UNITS = 3;
+// Before any collection/reasoning/writing: at most two spending opportunities
+// per target/UTC ISO week, including holds, crashes and census-only runs.
+export const ROUNDUP_MODEL_ATTEMPTS_PER_WEEK = 2;
 
 function censusCounts(census) {
   if (!census || typeof census !== 'object' || Array.isArray(census)) return {};
@@ -1771,12 +1775,25 @@ function censusCounts(census) {
 }
 
 // Bounded hold census: counts and top reasons only; never URLs or evidence text.
-function holdCensus(result) {
-  const counts = censusCounts(result?.census);
+function holdCensus(result, edition = null) {
+  const counts = censusCounts({ ...result?.census, byReason: { ...result?.census?.byReason,
+    ...edition?.exclusionCounts, ...edition?.reasonCounts } });
   for (const key of ['units', 'coreUnits', 'coreAnchorUnits']) if (Number.isInteger(result?.[key]) && result[key] >= 0) counts[key] = result[key];
   const reasons = (Array.isArray(result?.reasons) ? result.reasons : []).filter((reason) => typeof reason === 'string' && /^[a-z0-9-]{1,40}$/.test(reason)).slice(0, 5);
   if (reasons.length) counts.byReason = { ...(counts.byReason ?? {}), ...Object.fromEntries(reasons.map((reason) => [reason, counts.byReason?.[reason] ?? 1])) };
   return counts;
+}
+
+function alreadyPublishedRoundup(result, { exportedPosts, generatedPosts, week, slotSlug, modules }) {
+  if (result?.decision !== 'already-published') return false;
+  const edition = modules.isoWeekOf(`${week}T00:00:00.000Z`).isoWeek;
+  const slug = modules.roundupSlug(edition);
+  if (result.pipeline !== 'structured-v2' || result.published !== false || result.technicalFailure !== false
+    || result.isoWeek !== edition || result.slug !== slug || slotSlug !== slug
+    || !isIsoInstant(result.now) || modules.isoWeekOf(result.now).isoWeek !== edition
+    || !Array.isArray(exportedPosts) || !exportedPosts.some((post) => post.slug === slug)
+    || !isDeepStrictEqual(exportedPosts, generatedPosts)) throw new Error('roundup artifact inconsistent');
+  return true;
 }
 
 // Returns {hold:true, census} for a consistent structured-v2 hold, {post, result,
@@ -1786,8 +1803,10 @@ export function validateRoundupOutput({ out, exportedPosts, generatedPosts, week
   let pack;
   try {
     result = readBoundedJson(path.join(out, 'result.json'), CADENCE.artifactMaxBytes);
-    pack = readBoundedJson(path.join(out, 'pack.json'), CADENCE.artifactMaxBytes);
   } catch { throw new Error('roundup artifact invalid'); }
+  if (alreadyPublishedRoundup(result, { exportedPosts, generatedPosts, week, slotSlug, modules })) return { alreadyPublished: true };
+  try { pack = readBoundedJson(path.join(out, 'pack.json'), CADENCE.artifactMaxBytes); }
+  catch { throw new Error('roundup artifact invalid'); }
   if (result?.decision === 'technical-failure') throw new Error('roundup model technical failure');
   if (!result || typeof result !== 'object' || Array.isArray(result) || result.pipeline !== 'structured-v2'
     || typeof result.published !== 'boolean' || !['publish', 'hold'].includes(result.decision)
@@ -1799,7 +1818,8 @@ export function validateRoundupOutput({ out, exportedPosts, generatedPosts, week
   if (kept !== exportedPosts.length || generatedPosts.length !== exportedPosts.length + added.length) throw new Error('roundup artifact inconsistent');
   if (result.decision === 'hold') {
     if (result.published !== false || added.length !== 0) throw new Error('roundup artifact inconsistent');
-    return { hold: true, census: holdCensus(result) };
+    const edition = modules.summarizeRoundupCensus(result);
+    return { hold: true, census: holdCensus(result, edition), edition };
   }
   if (result.published !== true || added.length !== 1 || !Number.isInteger(result.units) || result.units < ROUNDUP_MIN_UNITS
     || !Number.isInteger(result.coreAnchorUnits) || result.coreAnchorUnits < 1 || pack.units.length !== result.units
@@ -1813,7 +1833,8 @@ export function validateRoundupOutput({ out, exportedPosts, generatedPosts, week
     || result.slug !== expectedSlug || result.slug !== slotSlug || post.slug !== result.slug || post.category !== 'news') throw new Error('roundup artifact inconsistent');
   if (!post.roundupCoverage || modules.roundupCoverageErrors(post).length) throw new Error('roundup artifact inconsistent');
   if (!HEX64.test(result.packDigest ?? '') || modules.roundupPackDigest(pack) !== result.packDigest) throw new Error('roundup artifact inconsistent');
-  return { hold: false, result, pack, post, census: holdCensus(result) };
+  const edition = modules.summarizeRoundupCensus(result);
+  return { hold: false, result, pack, post, census: holdCensus(result, edition), edition };
 }
 
 function roundupArtifactDir(deps, target, week, digest) {
@@ -1910,39 +1931,71 @@ function retryRoundupAttempt(run, token, attempt, slotSlug) {
 
 // One v2 pipeline pass for this slot. Collection is reused only within the same
 // slot (crash resume); a later slot re-collects fresh signals.
-function runRoundupPipeline({ deps, slot, now, dryRun }) {
+function claimRoundupModelAttempt({ deps, target, slot, now }) {
+  if (!/^[a-z][a-z0-9-]{0,31}$/.test(target)) throw new Error('invalid roundup target');
+  const editionId = deps.modules.isoWeekOf(now).isoWeek;
+  const dir = path.join(deps.stateRoot, 'roundup-model-attempts', target, editionId);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  for (let attempt = 1; attempt <= ROUNDUP_MODEL_ATTEMPTS_PER_WEEK; attempt++) {
+    let fd;
+    try { fd = fs.openSync(path.join(dir, `${attempt}.json`), 'wx', 0o600); }
+    catch (error) { if (error.code === 'EEXIST') continue; throw error; }
+    // A crash or partial write still consumes this opportunity. Never reclaim
+    // it automatically: an unknown provider outcome may already be billable.
+    try { fs.writeFileSync(fd, JSON.stringify({ version: 1, target, editionId, slot, at: now.toISOString(), attempt }) + '\n'); }
+    finally { fs.closeSync(fd); }
+    deps.log('roundup-model-attempt', { editionId, attempt, limit: ROUNDUP_MODEL_ATTEMPTS_PER_WEEK });
+    return true;
+  }
+  deps.log('roundup-model-attempt-cap', { editionId, limit: ROUNDUP_MODEL_ATTEMPTS_PER_WEEK });
+  return false;
+}
+
+function runRoundupPipeline({ deps, target, slot, now, dryRun }) {
+  if (!claimRoundupModelAttempt({ deps, target, slot, now })) return { capped: true };
   const runDir = path.join(deps.stateRoot, 'roundup', slot);
   const collect = path.join(runDir, 'collect');
   const out = path.join(runDir, 'out');
   fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
   fs.rmSync(out, { recursive: true, force: true });
   if (!fs.existsSync(path.join(collect, 'signals.jsonl')))
-    deps.source(ROUNDUP_V2_RUN, ['--collect', '--out', collect, '--now', now.toISOString()]);
-  deps.source(ROUNDUP_V2_RUN, ['--run', collect, '--out', out, '--root', deps.repo, '--now', now.toISOString(), ...(dryRun ? ['--dry-run'] : [])]);
+    deps.source(ROUNDUP_V2_RUN, ['--collect', '--out', collect, '--now', now.toISOString(), '--target', target]);
+  deps.source(ROUNDUP_V2_RUN, ['--run', collect, '--out', out, '--root', deps.repo, '--now', now.toISOString(), '--target', target, ...(dryRun ? ['--dry-run'] : [])]);
   return { out, snapshots: path.join(collect, 'snapshots') };
 }
 
-function censusOnlyRoundup({ slot, deps, now, week, mode }) {
+function censusOnlyRoundup({ target, slot, deps, now, week, mode }) {
   // No reservation, attempt or submit. Even if the writer mistakenly accepts an
   // item, its dry run cannot append a post; independently verify the exported
   // posts stayed byte-identical.
-  deps.exportSnapshot();
+  const snapshot = deps.exportSnapshot();
+  const slotSlug = deps.modules.roundupSlug(deps.modules.isoWeekOf(now).isoWeek);
+  if (snapshot.posts.some((post) => post.slug === slotSlug)) return { noChanges: true, reason: 'roundup-already-published', week };
   const postsFile = path.join(deps.repo, 'data', 'posts.json');
   const before = fs.readFileSync(postsFile, 'utf8');
-  const { out } = runRoundupPipeline({ deps, slot, now, dryRun: true });
+  const pipeline = runRoundupPipeline({ deps, target, slot, now, dryRun: true });
+  if (pipeline.capped) return { noChanges: true, reason: 'roundup-model-attempt-cap', week };
+  const { out } = pipeline;
   let result;
   let pack;
   try {
     result = readBoundedJson(path.join(out, 'result.json'), CADENCE.artifactMaxBytes);
-    pack = readBoundedJson(path.join(out, 'pack.json'), CADENCE.artifactMaxBytes);
   } catch { throw new Error('roundup census invalid'); }
+  const generatedPosts = readBoundedJson(postsFile, CADENCE.postsMaxBytes);
+  if (alreadyPublishedRoundup(result, { exportedPosts: snapshot.posts, generatedPosts, week, slotSlug, modules: deps.modules })) {
+    if (fs.readFileSync(postsFile, 'utf8') !== before) throw new Error('roundup census invalid');
+    return { noChanges: true, reason: 'roundup-already-published', week };
+  }
+  try { pack = readBoundedJson(path.join(out, 'pack.json'), CADENCE.artifactMaxBytes); }
+  catch { throw new Error('roundup census invalid'); }
   if (result?.decision === 'technical-failure') throw new Error('roundup model technical failure');
   if (result?.pipeline !== 'structured-v2' || result.published !== false || !result.census || typeof result.census !== 'object' || Array.isArray(result.census)
     || !pack || !Array.isArray(pack.units) || fs.readFileSync(postsFile, 'utf8') !== before)
     throw new Error('roundup census invalid');
-  const census = holdCensus(result);
-  deps.log('roundup-publication-held', { week, mode, census });
-  return { noChanges: true, reason: 'roundup-publication-disabled', census, week };
+  const edition = deps.modules.summarizeRoundupCensus(result);
+  const census = holdCensus(result, edition);
+  deps.log('roundup-publication-held', { week, mode, census, edition });
+  return { noChanges: true, reason: 'roundup-publication-disabled', census, week, edition };
 }
 
 // Prior-week roundup reconciliation (§10.3.1): settle up to two unresolved
@@ -1991,7 +2044,7 @@ export function runWeeklyRoundup({ target, slot, request = {}, deps }) {
   const count = call('count');
   deps.log('cadence-count', { week, roundupCount: count.roundupCount });
   if (count.roundupCount >= 1) return { cadenceMet: true, noChanges: true };
-  if (mode === 'census-only') return censusOnlyRoundup({ slot, deps, now, week, mode });
+  if (mode === 'census-only') return censusOnlyRoundup({ target, slot, deps, now, week, mode });
   const run = { deps, call, target, week, kind: 'roundup', lane: 'roundup', actor: `runner:weekly-roundup#${slot}` };
   const reservation = call('reserve', ['--lane', 'roundup', '--slot-number', 1, '--owner', `runner:weekly-roundup:${target}:${slot}`, '--lease-seconds', CADENCE.leaseSeconds]);
   // Losers of the one-per-week roundup slot never draft a second candidate.
@@ -2020,16 +2073,20 @@ export function runWeeklyRoundup({ target, slot, request = {}, deps }) {
       if (resumed.state !== 'closed') return finish(resumed);
     }
     const snapshot = deps.exportSnapshot();
-    const { out, snapshots } = runRoundupPipeline({ deps, slot, now, dryRun: false });
+    if (snapshot.posts.some((post) => post.slug === slotSlug)) return { noChanges: true, reason: 'roundup-already-published', week };
+    const pipeline = runRoundupPipeline({ deps, target, slot, now, dryRun: false });
+    if (pipeline.capped) return { noChanges: true, reason: 'roundup-model-attempt-cap', week };
+    const { out, snapshots } = pipeline;
     let generatedPosts;
     try { generatedPosts = readBoundedJson(path.join(deps.repo, 'data', 'posts.json'), CADENCE.postsMaxBytes); }
     catch { throw new Error('roundup artifact invalid'); }
     const checked = validateRoundupOutput({ out, exportedPosts: snapshot.posts, generatedPosts, week, slotSlug, modules: deps.modules });
+    if (checked.alreadyPublished) return { noChanges: true, reason: 'roundup-already-published', week };
     if (checked.hold) {
       // Non-terminal hold under the §7 rule: no attempt; the slot is released so a
       // later slot this week re-collects. Only `cadence deadline` emits a missed alert.
-      deps.log('roundup-hold', { week, census: checked.census });
-      return { noChanges: true, reason: 'roundup-hold', census: checked.census, week };
+      deps.log('roundup-hold', { week, census: checked.census, edition: checked.edition });
+      return { noChanges: true, reason: 'roundup-hold', census: checked.census, week, edition: checked.edition };
     }
     const digest = checked.result.packDigest;
     const dir = roundupArtifactDir(deps, target, week, digest);
@@ -2053,11 +2110,11 @@ export function runWeeklyRoundup({ target, slot, request = {}, deps }) {
 // loaded from the pinned, freshly checked-out repo, never from scratch.
 async function trustedModules(root) {
   const load = (rel) => import(pathToFileURL(path.join(root, rel)).href);
-  const [cadence, queue, pack, evidence, roundup, roundupMode, validate, redirectModule] = await Promise.all([
+  const [cadence, queue, pack, evidence, roundup, roundupMode, validate, redirectModule, roundupCensus] = await Promise.all([
     load('scripts/content/cadence.mjs'), load('scripts/automation/topic-queue.mjs'), load('scripts/automation/blog-source-pack.mjs'),
     load('scripts/news-pilot/roundup-evidence.mjs'), load('scripts/news-pilot/roundup.mjs'),
     load('scripts/content/roundup-mode.mjs'), load('scripts/content/validate.mjs'),
-    load('scripts/content/redirects.mjs'),
+    load('scripts/content/redirects.mjs'), load('scripts/news-pilot/roundup-census.mjs'),
   ]);
   const redirects = await redirectModule.siteRedirects();
   return {
@@ -2068,6 +2125,7 @@ async function trustedModules(root) {
     buildSourcePack: pack.buildSourcePack, verifySourcePack: pack.verifySourcePack, canonicalJson: pack.canonicalJson, checkDraftAgainstPack: pack.checkDraftAgainstPack,
     roundupPackDigest: evidence.roundupPackDigest, isoWeekOf: roundup.isoWeekOf, roundupSlug: roundup.roundupSlug,
     roundupPublication: roundupMode.ROUNDUP_PUBLICATION, roundupCoverageErrors: validate.roundupCoverageErrors,
+    summarizeRoundupCensus: roundupCensus.summarizeRoundupCensus,
   };
 }
 

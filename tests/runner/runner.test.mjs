@@ -12,10 +12,14 @@ const dirname = path.dirname(fileURLToPath(import.meta.url));
 const owned = path.resolve(dirname, '../../ops/exedev-runner');
 const read = (name) => fs.readFileSync(path.join(owned, name), 'utf8');
 
-test('regular UTC jobs plus disabled held preparation and opt-in backfill have approved schedules; roundup has no timer', () => {
+test('regular UTC jobs retain approved schedules; proposed roundup timer stays disabled pending activation', () => {
   assert.equal(JOBS['weekly-roundup'].calendar, null);
   assert.equal(JOBS['weekly-roundup'].stagingOnly, true);
-  assert.equal(fs.existsSync(path.join(owned, 'lv-runner-weekly-roundup.timer')), false, 'on-demand only: no timer unit');
+  assert.match(read('lv-runner-weekly-roundup.timer'), /OnCalendar=Wed,Fri,Sun \*-\*-\* 16:00:00 UTC/);
+  const plan = spawnSync('bash', [path.join(owned, 'install.sh'), '--plan'], { encoding: 'utf8' });
+  assert.equal(plan.status, 0, plan.stderr);
+  assert.match(plan.stdout, /systemctl disable --now lv-runner-weekly-roundup\.timer/);
+  assert.doesNotMatch(plan.stdout, /systemctl enable/);
   const timed = Object.entries(JOBS).filter(([, spec]) => spec.calendar);
   assert.deepEqual(Object.fromEntries(timed.map(([job, spec]) => [job, spec.calendar])), {
     'topic-discovery': 'Mon *-*-* 10:00:00 UTC',
@@ -273,7 +277,10 @@ test('installer keeps the unaccepted SEO writer disabled without toggling other 
   const install = fs.readFileSync(new URL('../../ops/exedev-runner/install.sh', import.meta.url), 'utf8');
   assert.match(install, /systemctl daemon-reload[\s\S]*systemctl disable --now lv-runner-seo-improvements\.timer/);
   assert.doesNotMatch(install, /systemctl enable/);
-  assert.match(install, /other timer states unchanged/);
+  const plan = spawnSync('bash', [path.join(owned, 'install.sh'), '--plan'], { encoding: 'utf8' });
+  assert.equal(plan.status, 0, plan.stderr);
+  for (const job of ['topic-discovery', 'discover-businesses', 'news', 'weekly-growth-report', 'weekly-blog'])
+    assert.doesNotMatch(plan.stdout, new RegExp(`systemctl (?:enable|disable|start|stop).*lv-runner-${job}\\.timer`));
 });
 
 test('gate log records the judging model on success and flags a fallback-approved publish', () => {

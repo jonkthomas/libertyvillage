@@ -16,6 +16,7 @@ import { submitContent } from '../../scripts/content/submit.mjs';
 import { runRoundupV2 } from '../../scripts/news-pilot/roundup-v2-run.mjs';
 import { extractRoundupRecords } from '../../scripts/news-pilot/roundup-records.mjs';
 import { ROUNDUP_SOURCES } from '../../scripts/news-pilot/sources.mjs';
+import { sourceEnv } from '../../ops/exedev-runner/runner.mjs';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const skip = !hasTestDb && 'CONTENT_TEST_DATABASE_URL not set';
@@ -72,10 +73,25 @@ const writer = ({ refuse = null } = {}) => async (pack) => {
   };
 };
 
+// These serial tests share a process with the local DB helper, unlike the
+// launcher's source child. Use the same real sourceEnv allowlist for the actual
+// process environment during the pipeline, then restore the DB binding.
+async function sourcePipeline(args, deps) {
+  const saved = { ...process.env };
+  const source = sourceEnv(saved, 'weekly-roundup');
+  for (const key of Object.keys(process.env)) delete process.env[key];
+  Object.assign(process.env, source);
+  try { return await runRoundupV2(args, deps); }
+  finally {
+    for (const key of Object.keys(process.env)) delete process.env[key];
+    Object.assign(process.env, saved);
+  }
+}
+
 async function pipeline(input, { refuse, at = now } = {}) {
   const run = fs.mkdtempSync(path.join(os.tmpdir(), 'lv-roundup-real-run-'));
   const out = path.join(run, 'out');
-  const built = await runRoundupV2({ run, out, root: ROOT, now: at, dryRun: true }, {
+  const built = await sourcePipeline({ run, out, root: ROOT, now: at, dryRun: true }, {
     signals: input.signals, reasoned: { forms: input.forms, excluded: [] }, verifyOptions: { fetcher: input.fetcher }, write: writer({ refuse }),
   });
   if (built.post) fs.writeFileSync(path.join(out, 'post.json'), JSON.stringify(built.post));
@@ -119,13 +135,29 @@ test('round-2 refusal below 3/1 holds, and a refusal naming no counted unit hold
   const input = edition({ privateUnit: true });
   const run = fs.mkdtempSync(path.join(os.tmpdir(), 'lv-roundup-real-run-'));
   for (const unitId of ['2', null]) {
-    const unknown = await runRoundupV2({ run, out: path.join(run, `out-${unitId}`), root: ROOT, now, dryRun: true }, {
+    const unknown = await sourcePipeline({ run, out: path.join(run, `out-${unitId}`), root: ROOT, now, dryRun: true }, {
       signals: input.signals, reasoned: { forms: input.forms, excluded: [] }, verifyOptions: { fetcher: input.fetcher },
       write: async (pack) => ({ ...(await writer()(pack)), refused: [unitId] }),
     });
     assert.equal(unknown.result.decision, 'hold', String(unitId));
     assert.equal(unknown.result.census.writerError, 'roundup_refused_unit_unknown');
     assert.equal(unknown.post, null);
+  }
+});
+
+test('source boundary still refuses privileged callers; the fixture strips and restores env even on failure', async () => {
+  const saved = { ...process.env };
+  process.env.CONTENT_DATABASE_URL = 'fixture-private-database-binding';
+  process.env.SLACK_WEBHOOK_URL = 'fixture-private-notifier-binding';
+  const args = { run: ROOT, out: path.join(ROOT, 'data', 'source-refusal'), root: ROOT, now, dryRun: true };
+  try {
+    await assert.rejects(runRoundupV2(args), /roundup_source_env_privileged/);
+    await assert.rejects(sourcePipeline(args), /roundup output may not be under data/);
+    assert.equal(process.env.CONTENT_DATABASE_URL, 'fixture-private-database-binding');
+    assert.equal(process.env.SLACK_WEBHOOK_URL, 'fixture-private-notifier-binding');
+  } finally {
+    for (const key of Object.keys(process.env)) delete process.env[key];
+    Object.assign(process.env, saved);
   }
 });
 

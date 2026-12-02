@@ -8,7 +8,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { runWeeklyBlog, runWeeklyRoundup } from '../../ops/exedev-runner/runner.mjs';
+import http from 'node:http';
+import { once } from 'node:events';
+import { main, sourceEnv, validateRoundupOutput, ROUNDUP_MODEL_ATTEMPTS_PER_WEEK, runWeeklyBlog, runWeeklyRoundup } from '../../ops/exedev-runner/runner.mjs';
 import { SUN, WED, attemptsOf, createWorld, submitCalls } from './fake-cadence.mjs';
 import { roundupPackDigest } from '../../scripts/news-pilot/roundup-evidence.mjs';
 import { buildFixture, igUnit, unit } from '../content/fixtures/roundup-v2.mjs';
@@ -107,8 +109,12 @@ test('a §7 hold is non-terminal: no attempt, bounded census, slot released; a l
   const world = withWorld(t);
   world.roundupPlan = [holdWriter()];
   const held = run(world);
-  assert.deepEqual(held, { noChanges: true, reason: 'roundup-hold', week: '2026-09-28',
+  const { edition, ...outcome } = held;
+  assert.deepEqual(outcome, { noChanges: true, reason: 'roundup-hold', week: '2026-09-28',
     census: { signals: 9, admitted: 2, units: 2, coreUnits: 1, coreAnchorUnits: 1, byReason: { 'weak-source': 3, 'below-minimum': 1 } } });
+  assert.equal(edition.editionId, '2026-W40');
+  assert.equal(edition.reasonCounts['below-minimum'], 1);
+  assert.equal(edition.units, 2);
   assert.equal(attemptsOf(world, 'roundup').length, 0, 'no attempt row for a hold');
   assert.equal(submitCalls(world).length, 0);
   assert.equal([...world.alerts.values()].filter((alert) => alert.week === '2026-09-28').length, 0, 'a hold never raises its own week\'s missed alert');
@@ -413,4 +419,141 @@ test('the blog lane reads unresolved attempts with --lane content', (t) => {
   try { runWeeklyBlog({ target: 'staging', slot: '202609301100-bloglane', request: {}, deps: world.deps }); } catch { /* cadence outcome irrelevant here */ }
   const call = world.calls.find((args) => args[1] === 'unresolved');
   assert.deepEqual(call.slice(-2), ['--lane', 'content']);
+});
+
+test('source target is derived from the trusted binding and passed to collect and write', (t) => {
+  const world = withWorld(t);
+  world.roundupPlan = [holdWriter()];
+  const held = run(world);
+  assert.equal(held.edition.noticeKey, 'weekly-roundup:2026-W40:hold');
+  for (const call of v2Calls(world)) assert.equal(call.args[call.args.indexOf('--target') + 1], 'staging');
+  const env = sourceEnv({ CONTENT_TARGET: 'staging', ROUNDUP_SOURCE_TARGET: 'production',
+    CONTENT_DATABASE_URL: 'fixture-private', SLACK_WEBHOOK_URL: 'fixture-private' }, 'weekly-roundup');
+  assert.equal(env.ROUNDUP_SOURCE_TARGET, 'staging');
+  assert.equal(env.CONTENT_TARGET, undefined);
+  assert.equal(env.CONTENT_DATABASE_URL, undefined);
+  assert.equal(env.SLACK_WEBHOOK_URL, undefined);
+  assert.equal(sourceEnv({ CONTENT_TARGET: 'production' }, 'news').ROUNDUP_SOURCE_TARGET, undefined);
+});
+
+for (const mode of ['structured-v2', 'census-only']) test(`existing canonical export is a quiet ${mode} no-op with no spending or cadence claim`, (t) => {
+  const world = withWorld(t);
+  world.posts.push({ slug: SLUG, category: 'news' });
+  const result = runWeeklyRoundup({ target: 'staging', slot: '202609301100-existing', request: {},
+    deps: { ...world.deps, roundupPublicationMode: mode } });
+  assert.deepEqual(result, { noChanges: true, reason: 'roundup-already-published', week: '2026-09-28' });
+  assert.equal(v2Calls(world).length, 0);
+  assert.equal(attemptsOf(world, 'roundup').length, 0);
+  assert.equal(fs.existsSync(path.join(world.stateRoot, 'roundup-model-attempts')), false);
+});
+
+test('already-published result needs no pack, but must bind the same edition and unchanged export', (t) => {
+  const world = withWorld(t), out = path.join(world.stateRoot, 'already');
+  fs.mkdirSync(out);
+  const posts = [{ slug: SLUG, category: 'news' }];
+  const result = { pipeline: 'structured-v2', decision: 'already-published', published: false,
+    technicalFailure: false, isoWeek: '2026-W40', slug: SLUG, now: WED.toISOString() };
+  writeJson(path.join(out, 'result.json'), result);
+  const options = { out, exportedPosts: posts, generatedPosts: structuredClone(posts),
+    week: '2026-09-28', slotSlug: SLUG, modules: world.deps.modules };
+  assert.deepEqual(validateRoundupOutput(options), { alreadyPublished: true });
+  assert.equal(fs.existsSync(path.join(out, 'pack.json')), false);
+  assert.throws(() => validateRoundupOutput({ ...options, exportedPosts: [] }), /roundup artifact inconsistent/);
+  assert.throws(() => validateRoundupOutput({ ...options, generatedPosts: [...posts, { slug: 'unrequested' }] }), /roundup artifact inconsistent/);
+  writeJson(path.join(out, 'result.json'), { ...result, isoWeek: '2026-W41' });
+  assert.throws(() => validateRoundupOutput(options), /roundup artifact inconsistent/);
+});
+
+test('two weekly holds exhaust the fixed spending cap across invocations; next ISO week can spend again', (t) => {
+  const world = withWorld(t);
+  world.roundupPlan = [holdWriter(), holdWriter(), writer()];
+  assert.equal(ROUNDUP_MODEL_ATTEMPTS_PER_WEEK, 2);
+  assert.equal(run(world).reason, 'roundup-hold');
+  world.now = new Date('2026-10-02T16:00:00Z');
+  assert.equal(run(world, 'staging', '202610021600-spendtwo').reason, 'roundup-hold');
+  world.now = SUN;
+  const capped = runWeeklyRoundup({ target: 'staging', slot: '202610041600-spendthree', request: {}, deps: { ...world.deps } });
+  assert.deepEqual(capped, { noChanges: true, reason: 'roundup-model-attempt-cap', week: '2026-09-28' });
+  assert.equal(v2Calls(world).length, 4, 'third slot never collects or writes');
+  assert.equal(submitCalls(world).length, 0);
+  const dir = path.join(world.stateRoot, 'roundup-model-attempts/staging/2026-W40');
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['1.json', '2.json']);
+  for (const name of fs.readdirSync(dir)) assert.equal(fs.statSync(path.join(dir, name)).mode & 0o777, 0o600);
+  assert.equal([...world.slots.values()].find((slot) => slot.lane === 'roundup').token, null);
+  world.now = MON;
+  assert.equal(run(world, 'staging', '202610051600-nextweek').success, true);
+  assert.equal(v2Calls(world).length, 6);
+  assert.deepEqual(fs.readdirSync(path.join(world.stateRoot, 'roundup-model-attempts/staging/2026-W41')), ['1.json']);
+});
+
+test('census-only runs share the same weekly cap without any publication attempt', (t) => {
+  const world = withWorld(t);
+  world.roundupPlan = [holdWriter(), holdWriter()];
+  assert.equal(censusRun(world).reason, 'roundup-publication-disabled');
+  assert.equal(censusRun(world, '202610021100-census2').reason, 'roundup-publication-disabled');
+  assert.equal(censusRun(world, '202610041100-census3').reason, 'roundup-model-attempt-cap');
+  assert.equal(v2Calls(world).length, 4);
+  assert.equal(attemptsOf(world, 'roundup').length, 0);
+  assert.equal(submitCalls(world).length, 0);
+});
+
+test('failed collection still consumes a spending opportunity; a third invocation cannot retry it', (t) => {
+  const world = withWorld(t);
+  world.collectFails = true;
+  assert.throws(() => run(world), (error) => error.cliFailure?.reason === 'cli-operation');
+  assert.throws(() => run(world, 'staging', '202610021100-failed2'), (error) => error.cliFailure?.reason === 'cli-operation');
+  assert.equal(run(world, 'staging', '202610041100-failed3').reason, 'roundup-model-attempt-cap');
+  assert.equal(v2Calls(world).length, 2);
+  assert.equal(submitCalls(world).length, 0);
+});
+
+test('torn claim files remain occupied; retained artifact resume does not spend a new opportunity', (t) => {
+  const torn = withWorld(t);
+  const dir = path.join(torn.stateRoot, 'roundup-model-attempts/staging/2026-W40');
+  fs.mkdirSync(dir, { recursive: true });
+  for (const n of [1, 2]) fs.writeFileSync(path.join(dir, `${n}.json`), '');
+  assert.equal(run(torn).reason, 'roundup-model-attempt-cap');
+  assert.equal(v2Calls(torn).length, 0);
+
+  const world = withWorld(t);
+  world.roundupPlan = [writer()];
+  world.submitPlan = ['network'];
+  assert.throws(() => run(world), (error) => error.cliFailure?.reason === 'cli-network');
+  fs.writeFileSync(path.join(world.stateRoot, 'roundup-model-attempts/staging/2026-W40/2.json'), '');
+  assert.equal(run(world, 'staging', '202610021100-retained').success, true);
+  assert.equal(v2Calls(world).length, 2, 'resumed from original artifacts at cap');
+  assert.equal(attemptsOf(world, 'roundup').length, 1);
+});
+
+test('real runner hold outcomes use the existing incident path once per edition; capped slots stay quiet', async (t) => {
+  const world = withWorld(t), messages = [];
+  const receiver = http.createServer((req, res) => {
+    let body = '';
+    req.setEncoding('utf8');
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => { messages.push(JSON.parse(body)); res.end('ok'); });
+  });
+  receiver.listen(0, '127.0.0.1');
+  await once(receiver, 'listening');
+  t.after(() => { receiver.closeAllConnections(); receiver.close(); });
+  const webhook = `http://127.0.0.1:${receiver.address().port}/slack`;
+  const env = { CONTENT_TARGET: 'staging', CONTENT_DB_NAME: 'lv_staging',
+    CONTENT_DATABASE_URL: 'postgres://fixture@127.0.0.1:1/lv_staging', CONTENT_DATABASE_URL_UNPOOLED: 'postgres://fixture@127.0.0.1:1/lv_staging',
+    CONTENT_SITE_URL: 'https://staging.example', CONTENT_SITE_BYPASS: 'fixture-only',
+    CONTENT_DEPLOY_HOOK_URL: 'https://staging.example/hook', SLACK_WEBHOOK_URL: webhook };
+  world.roundupPlan = [holdWriter(), holdWriter(), holdWriter()];
+  const deps = { env, stateRoot: world.stateRoot, logRoot: path.join(world.stateRoot, 'logs'),
+    now: () => world.now, held: () => false, checkout: () => 'a'.repeat(40),
+    runJob: (_job, target, slot) => run(world, target, slot) };
+  for (const slot of ['202609301100-first', '202610021100-second', '202610041100-capped'])
+    await main(['weekly-roundup', 'staging', slot], deps);
+  assert.equal(messages.length, 1);
+  assert.equal(v2Calls(world).length, 4);
+  assert.match(messages[0].text, /roundup-held/);
+  assert.doesNotMatch(messages[0].text, /source\.example|example\.org\/roundup|verbatim|never logged|fixture-private/);
+  world.now = MON;
+  await main(['weekly-roundup', 'staging', '202610051100-nextedition'], deps);
+  assert.equal(messages.length, 2);
+  const incidents = JSON.parse(fs.readFileSync(path.join(world.stateRoot, 'incidents.json'))).incidents;
+  assert.equal(Object.keys(incidents).length, 2);
 });

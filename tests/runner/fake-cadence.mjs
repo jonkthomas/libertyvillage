@@ -14,9 +14,10 @@ import { roundupPackDigest } from '../../scripts/news-pilot/roundup-evidence.mjs
 import { isoWeekOf, roundupSlug } from '../../scripts/news-pilot/roundup.mjs';
 import { ROUNDUP_PUBLICATION } from '../../scripts/content/roundup-mode.mjs';
 import { roundupCoverageErrors } from '../../scripts/content/validate.mjs';
+import { summarizeRoundupCensus } from '../../scripts/news-pilot/roundup-census.mjs';
 
 export const modules = Object.freeze({ weekStartUtc, checkTopicGroundability, reserveGuideEligibility, evaluateTopicEligibility, existingIntentKeys, SUPPLY, topicSupplyHealth, buildSourcePack, verifySourcePack, canonicalJson, checkDraftAgainstPack, roundupPackDigest, isoWeekOf, roundupSlug,
-  roundupPublication: ROUNDUP_PUBLICATION, roundupCoverageErrors });
+  roundupPublication: ROUNDUP_PUBLICATION, roundupCoverageErrors, summarizeRoundupCensus });
 
 const FAILED = new Set(['failed-before-submit', 'rejected', 'blocked', 'error']);
 const cliError = (reason, exit = 2) => Object.assign(new Error(`node scripts/content/cli.mjs exit ${exit}`), { cliFailure: { reason, action: 'x', exit } });

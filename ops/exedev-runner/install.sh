@@ -2,11 +2,15 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")" && pwd)
 unit_plan() {
+  local roundup_enabled=false
+  # Read before replacing units. Preserve an explicit prior activation; a new
+  # or disabled timer remains off. --plan shows the safe first-install path.
+  if [[ "${1:-}" != print_command ]] && systemctl is-enabled --quiet lv-runner-weekly-roundup.timer; then roundup_enabled=true; fi
   for file in "$root"/*.timer "$root/lv-runner@.service"; do "$@" install -m 0644 -o root -g root "$file" /etc/systemd/system/; done
   "$@" systemctl daemon-reload
   "$@" systemctl disable --now lv-runner-seo-improvements.timer
   "$@" systemctl disable --now lv-runner-weekly-blog-prepare.timer
-  "$@" systemctl disable --now lv-runner-weekly-roundup.timer
+  if [[ "$roundup_enabled" != true ]]; then "$@" systemctl disable --now lv-runner-weekly-roundup.timer; fi
 }
 print_command() { printf '%q ' "$@"; printf '\n'; }
 if [[ "${1:-}" == --plan && $# == 1 ]]; then unit_plan print_command; exit 0; fi
@@ -46,4 +50,4 @@ unit_plan command
 echo 'Held preparation timer disabled. Activate only after migration 0010, reviewed runner/CLI, target-bound LV_HELD_PREPARE_ENABLED=1 and separate rollout approval.'
 # Install code only; roundup needs the coordinated mode/launcher/runner/source
 # boundary and approved provider budget before any separately authorized enable.
-echo 'Installed runner. Refresh (SEO) and weekly roundup timers disabled pending activation acceptance; other timer states unchanged.'
+echo 'Installed runner. Refresh (SEO) disabled; roundup enable state preserved, new timers disabled pending activation acceptance.'

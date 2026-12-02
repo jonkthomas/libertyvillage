@@ -29,13 +29,14 @@ test('proposed timer uses existing Wed/Fri/Sun cadence, canonical production tar
   assert.equal(spawnSync('bash', ['-n', path.join(owned, 'launcher.sh')]).status, 0);
 });
 
-test('installer executed against command stubs installs timer code then disables roundup, never enables or starts it', (t) => {
+for (const enabled of [false, true]) test(`installer preserves prior roundup enabled=${enabled}; never enables or starts a timer`, (t) => {
   const w = world(t);
   fs.mkdirSync(path.join(w.dir, 'sudoers.d'));
   for (const name of ['launcher.sh', 'runner.mjs', 'generator_diag.py', 'lv-runner@.service', 'lv-runner-weekly-roundup.timer'])
     fs.copyFileSync(path.join(owned, name), path.join(w.dir, name));
-  for (const name of ['install', 'ln', 'chmod', 'visudo', 'systemctl'])
+  for (const name of ['install', 'ln', 'chmod', 'visudo'])
     w.stub(name, `printf '%s' '${name}' >> "$STUB_LOG"\nprintf ' %s' "$@" >> "$STUB_LOG"\nprintf '\\n' >> "$STUB_LOG"`);
+  w.stub('systemctl', `printf 'systemctl' >> "$STUB_LOG"\nprintf ' %s' "$@" >> "$STUB_LOG"\nprintf '\\n' >> "$STUB_LOG"\nif [[ "$1" == is-enabled ]]; then exit ${enabled ? 0 : 1}; fi`);
   w.stub('node', 'if [[ "$1" == --version ]]; then echo v22.23.2; fi');
   w.stub('id', 'exit 0');
   const script = fs.readFileSync(path.join(owned, 'install.sh'), 'utf8')
@@ -47,7 +48,9 @@ test('installer executed against command stubs installs timer code then disables
   const log = fs.readFileSync(w.log, 'utf8');
   assert.match(log, /install .*lv-runner-weekly-roundup\.timer \/etc\/systemd\/system\//);
   assert.match(log, /systemctl daemon-reload/);
-  assert.match(log, /systemctl disable --now lv-runner-weekly-roundup\.timer/);
+  assert.match(log, /systemctl is-enabled --quiet lv-runner-weekly-roundup\.timer/);
+  if (enabled) assert.doesNotMatch(log, /systemctl disable --now lv-runner-weekly-roundup\.timer/);
+  else assert.match(log, /systemctl disable --now lv-runner-weekly-roundup\.timer/);
   assert.doesNotMatch(log, /systemctl (?:enable|start|restart)/);
 });
 
