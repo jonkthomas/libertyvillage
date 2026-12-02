@@ -145,6 +145,13 @@ export function parseRun(fileName, text) {
           run.error = extra[0] ?? null;
         }
       }
+    } else if (ev.event === 'terminal-receipt') {
+      if (ev.stage === 'terminal' && ev.target === run.target && ev.job === run.job && ev.slot === run.slot
+        && ['success','failure'].includes(ev.status) && typeof ev.at === 'string' && Number.isFinite(Date.parse(ev.at))) {
+        run.terminalReceipt = {target:ev.target,job:ev.job,slot:ev.slot,stage:'terminal',status:ev.status,at:ev.at};
+        run.endedAt = ev.at;
+        if (ev.status === 'failure' || !run.outcome) run.outcome = ev.status;
+      }
     } else if (ev.event === 'incident-receipt') {
       const label = (value) => typeof value === 'string' && /^[A-Za-z0-9_.:+-]{1,160}$/.test(value);
       if ([ev.target, ev.job, ev.slot, ev.stage].every(label) && ['sent', 'unsent', 'unknown', 'sending'].includes(ev.status)

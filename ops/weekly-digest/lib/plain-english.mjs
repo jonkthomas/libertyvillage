@@ -116,6 +116,11 @@ const ENTRIES = {
     title: 'Could not reach the content database',
     cause: 'The connection to the content database timed out before it was ready.', impact: NO_CHANGE, action: RETRY,
   },
+  'news model technical failure': {
+    title: 'News generation had a technical failure',
+    cause: 'The news writer could not finish its model step.',
+    impact: NO_CHANGE, action: 'Inspect the private news run receipt and restore the failed provider or model step.',
+  },
   'cli-server': {
     title: 'Content database had a server error',
     cause: 'The content database returned a server error.', impact: NO_CHANGE, action: RETRY,

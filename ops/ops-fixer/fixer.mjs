@@ -139,6 +139,11 @@ export async function notifyFixer({ stateDir, now, records = [], history = [], r
     try { incidentKey(r); return ['sent', 'unsent', 'unknown'].includes(r.status); } catch { return false; }
   });
   const pending = new Map(Object.values(state.incidents).filter((r) => r.status === 'unsent').map((r) => [incidentKey(r), r]));
+  for (const receipt of remote) {
+    if (receipt.status === 'unsent' && receipt.target === 'production' && Date.parse(receipt.at) >= Date.parse(installedAt)) {
+      pending.set(incidentKey(receipt), receipt);
+    }
+  }
   for (const incident of incidents) pending.set(incidentKey(incident), incident);
   for (const record of [...history, ...records]) {
     if (!['escalated', 'budget-exhausted', 'low-supply'].includes(record.decision) || record.target !== 'production'

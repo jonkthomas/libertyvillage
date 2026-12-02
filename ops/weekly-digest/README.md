@@ -60,7 +60,7 @@ from the pi tool vault into `digest.env`, 0600; launchd cannot read
 
 The installer also wires **`com.jonkthomas.lv-daily-health`**, daily 12:15 in
 the Mac's local timezone (Toronto on the deployment Mac). Both launchd commands
-use memguard. `run-health.mjs` reads VM logs through the existing fetch/SSH
+run Node directly. `run-health.mjs` reads VM logs through the existing fetch/SSH
 adapter with ten-day coverage, timer/hold state, fixer useful-sweep and digest
 stage receipts. Daily jobs/fixer cross strictly after 26 hours; weekly jobs and
 digest stages after eight days. Starts cannot reset age. Healthy news no-posts
