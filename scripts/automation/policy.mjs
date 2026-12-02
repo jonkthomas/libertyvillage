@@ -5,7 +5,7 @@ import {
   BLOCKING_SEVERITIES,
   FORBIDDEN_PATH_PREFIXES,
   FORBIDDEN_PATHS,
-  GATE_MODEL,
+  GATE_MODELS,
   KIND_POLICIES,
   MAX_HEALS,
   MAX_REPAIRS,
@@ -283,7 +283,7 @@ export function evaluateVerdict(raw, expectedSha) {
   const expectedKeys = ['commit_sha', 'findings', 'model', 'overall'];
   if (keys.join(',') !== expectedKeys.sort().join(',')) errors.push('verdict has missing or unexpected top-level fields');
   if (typeof raw.overall !== 'number' || !Number.isFinite(raw.overall) || raw.overall < 0 || raw.overall > 10) errors.push('overall must be a number from 0 to 10');
-  if (raw.model !== GATE_MODEL) errors.push(`model must be ${GATE_MODEL}`);
+  if (!GATE_MODELS.includes(raw.model)) errors.push(`model must be one of ${GATE_MODELS.join(', ')}`);
   if (!isExactSha(raw.commit_sha) || raw.commit_sha !== expectedSha) errors.push('commit_sha must match the reviewed exact SHA');
   if (!Array.isArray(raw.findings)) errors.push('findings must be an array');
   else {

@@ -365,6 +365,7 @@ async function drive({ db, id, token, actor, script, env, deps, checkout, rt }) 
     return {
       submissionId: id, state: submission.state, decision: submission.decision,
       overall: last?.overall == null ? null : Number(last.overall), repairs: submission.repairs,
+      model: typeof last?.verdict?.model === 'string' ? last.verdict.model : null,
       message: [
         ...(Array.isArray(last?.lint?.errors) ? last.lint.errors : []),
         ...(Array.isArray(last?.verdict?.findings) ? last.verdict.findings.filter((finding) => BLOCKING_SEVERITIES.includes(finding.severity)).map((finding) => finding.note) : []),

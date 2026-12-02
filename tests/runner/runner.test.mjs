@@ -236,6 +236,25 @@ test('trusted CLI errors preserve safe classes and guidance without raw candidat
   assert.doesNotMatch(JSON.stringify(error), /private candidate|private-slug/);
 });
 
+test('a withdrawn gate model maps to its own failure class with a bounded redacted excerpt', () => {
+  const args = ['scripts/content/cli.mjs', 'gate'];
+  const failure = classifyCliFailure('node', args, {
+    status: 1,
+    stdout: JSON.stringify({ error: 'GateModelUnavailable', message: 'gate-model-unavailable: every configured gate model failed; last: API Error: 400 moonshotai/x is not a valid model ID' }),
+    stderr: 'node: noise\napi error 400',
+  });
+  assert.equal(failure.reason, 'gate-model-unavailable');
+  assert.equal(failure.action, 'inspect-gate-model');
+  assert.equal(failure.exit, 1);
+  assert.match(failure.excerpt, /not a valid model/);
+  assert.match(failure.excerpt, /api error 400/);
+  assert.ok(failure.excerpt.length <= 500);
+  // Stdout of foreign error classes is never excerpted (it can carry candidate text).
+  const generic = classifyCliFailure('node', args, { status: 1, stdout: JSON.stringify({ error: 'Error', message: 'private candidate text' }), stderr: '' });
+  assert.equal(generic.reason, 'cli-operation');
+  assert.equal(generic.excerpt, undefined);
+});
+
 test('news preflight and artifact handoff are ordered before submit', () => {
   const runner = read('runner.mjs');
   const preflight = runner.indexOf("'--state', 'open,gating'");

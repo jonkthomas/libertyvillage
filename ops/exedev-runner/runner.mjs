@@ -176,6 +176,7 @@ export function classifyCliFailure(binary, args, result) {
     ['ETIMEDOUT', ['cli-network', 'retry-original-slot']], ['ENOTFOUND', ['cli-network', 'retry-original-slot']],
     ['EAI_AGAIN', ['cli-network', 'retry-original-slot']], ['57P01', ['cli-database', 'retry-original-slot']],
     ['CadenceSchemaError', ['cli-schema', 'check-cadence-migrations']],
+    ['GateModelUnavailable', ['gate-model-unavailable', 'inspect-gate-model']],
     ['42P01', ['cli-schema', 'check-cadence-migrations']],
     ['3D000', ['cli-database-target', 'check-binding']],
     ['42501', ['cli-permission', 'check-database-role']],
@@ -192,8 +193,17 @@ export function classifyCliFailure(binary, args, result) {
   }
   if (!classification && result.error?.code === 'ETIMEDOUT') classification = ['cli-timeout', 'retry-original-slot'];
   classification ??= ['cli-operation', 'inspect-run-slot'];
+  const message = payload?.error === 'ValidationError' ? diagnosticMessage(payload.message) : undefined;
+  // Nov 29 class: keep a bounded, redacted excerpt so generic cli-operation
+  // outcomes stay diagnosable. Only the harness-authored GateModelUnavailable
+  // envelope contributes its message; every other failure keeps just the
+  // child's stderr tail (stdout can carry candidate content, never excerpted).
+  const excerpt = message ? undefined : diagnosticMessage([
+    payload?.error === 'GateModelUnavailable' && typeof payload?.message === 'string' ? payload.message.slice(0, 600) : '',
+    String(result.stderr ?? '').split('\n').filter(Boolean).slice(-20).join('\n'),
+  ].filter(Boolean).join(' | '))?.slice(0, 500);
   return { reason: classification[0], action: classification[1], exit: Number.isInteger(result.status) ? result.status : null,
-    ...(payload?.error === 'ValidationError' && diagnosticMessage(payload.message) ? { message: diagnosticMessage(payload.message) } : {}) };
+    ...(message ? { message } : {}), ...(excerpt ? { excerpt } : {}) };
 }
 
 export function command(binary, args, { cwd, env, allowExit = [] } = {}) {
@@ -219,7 +229,9 @@ export function gateDiagnostic(result) {
   try {
     const receipt = parseJson(result.stdout);
     const message = diagnosticMessage(receipt.message);
-    return { ...(typeof receipt.decision === 'string' && /^[a-z-]{1,40}$/.test(receipt.decision) ? { decision: receipt.decision } : {}), ...(message ? { message } : {}) };
+    return { ...(typeof receipt.decision === 'string' && /^[a-z-]{1,40}$/.test(receipt.decision) ? { decision: receipt.decision } : {}),
+      ...(typeof receipt.model === 'string' && /^[\w.-]{1,40}\/[\w.-]{1,60}$/.test(receipt.model) ? { model: receipt.model } : {}),
+      ...(message ? { message } : {}) };
   } catch { return {}; }
 }
 export function summarizeNewsDecision(result, discovery = null) {
@@ -728,7 +740,7 @@ function gateState(deps, target, id, actor) {
     if (Number(receipt?.submissionId) !== Number(id) || receipt?.state !== 'error'
       || receipt?.decision !== 'error' || receipt?.notified !== true || receipt?.error) {
       const failure = new Error('content gate failed');
-      failure.cliFailure = classifyCliFailure(node, ['scripts/content/cli.mjs', 'gate'], { stdout: result.stdout, status: 1 });
+      failure.cliFailure = classifyCliFailure(node, ['scripts/content/cli.mjs', 'gate'], { stdout: result.stdout, stderr: result.stderr, status: 1 });
       throw failure;
     }
   }
@@ -2061,7 +2073,7 @@ export async function main(argv = process.argv.slice(2)) {
   } catch (error) {
     const reason = failureReason(error);
     const stuckSubmissionId = Number.isSafeInteger(error?.stuckSubmissionId) && error.stuckSubmissionId > 0 ? error.stuckSubmissionId : null;
-    logLine(log, 'failure', { error: reason, ...(stuckSubmissionId ? { submissionId: stuckSubmissionId } : {}), ...(error?.cliFailure ? { action: error.cliFailure.action, exit: error.cliFailure.exit, ...(error.cliFailure.message ? { message: error.cliFailure.message } : {}) } : {}) });
+    logLine(log, 'failure', { error: reason, ...(stuckSubmissionId ? { submissionId: stuckSubmissionId } : {}), ...(error?.cliFailure ? { action: error.cliFailure.action, exit: error.cliFailure.exit, ...(error.cliFailure.message ? { message: error.cliFailure.message } : {}), ...(error.cliFailure.excerpt ? { excerpt: error.cliFailure.excerpt } : {}) } : {}) });
     const alerted = await alertFailure({ webhook: process.env.SLACK_WEBHOOK_URL, job, target, slot, reason, codeSuggestion: reason === 'SEO code suggestion; human PR required', stuckSubmissionId });
     if (!alerted) logLine(log, 'alert-failed');
     throw new Error(`runner failed: ${job}/${target}/${slot}`);
