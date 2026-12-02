@@ -78,8 +78,10 @@ export async function terminalizeHeld(client, submission, outcome) {
   const ref = { target: submission.target, weekStart, lane: 'content', slotNumber };
   const slot = row(await client.query(`select ${dateText} from content.cadence_slots where ${slotColumns} for update`, slotValues(ref)));
   const attempt = row(await client.query('select * from content.cadence_attempts where idempotency_key=$1 for update', [submission.idempotency_key]));
-  if (!slot || !attempt || number(attempt.submission_id) !== number(submission.id) || ![null, outcome].includes(attempt.outcome)) throw new StateError('held attempt cannot close');
-  await client.query('update content.cadence_attempts set outcome=$2,closed_at=now(),updated_at=now() where idempotency_key=$1', [submission.idempotency_key, outcome]);
+  if (!slot || !attempt || number(attempt.submission_id) !== number(submission.id) || (attempt.outcome !== null && !failed.has(attempt.outcome))) throw new StateError('held attempt cannot close');
+  // cadence outcome may have already recorded a terminal failure. Retain that
+  // audit receipt while allowing the never-public submission to close/expire.
+  if (attempt.outcome === null) await client.query('update content.cadence_attempts set outcome=$2,closed_at=now(),updated_at=now() where idempotency_key=$1', [submission.idempotency_key, outcome]);
   if (slot.attempt_ordinal === attempt.ordinal && number(slot.submission_id) === number(submission.id)) {
     await client.query(`update content.cadence_slots set state='ready',claim_token=null,claim_owner=null,claimed_until=null where ${slotColumns}`, slotValues(ref));
   }

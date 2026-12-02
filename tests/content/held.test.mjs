@@ -13,7 +13,7 @@ import { candidateDigest } from '../../scripts/content/canonical.mjs';
 import { checkTopicGroundability } from '../../scripts/automation/topic-queue.mjs';
 import * as store from '../../scripts/content/store.mjs';
 import * as cadence from '../../scripts/content/cadence.mjs';
-import { heldPolicyIdentity } from '../../scripts/content/gate.mjs';
+import { gateContent, heldPolicyIdentity } from '../../scripts/content/gate.mjs';
 import { runCli } from '../../scripts/content/cli.mjs';
 import { seededDb, localSite, baselineFile, FAST_SMOKE, publishDirect } from './fixtures/content-db.mjs';
 
@@ -50,7 +50,10 @@ async function fixture(t) {
   const deps = { smoke: FAST_SMOKE, clock: () => now.getTime(),
     review: async ({ contentSha }) => ({ ...verdict, model: GATE_MODEL, commit_sha: contentSha }),
     onPhase: (phase) => { if (fault === phase) { fault = null; throw new Error(`fault:${phase}`); } } };
-  ctx.cli = (args) => runCli([...args, ...(!args.includes('--target') ? ['--target', 'test'] : []), '--actor', 'uat:held'], { delegates: { heldRuntime: { env: site.env, deps, checkout: ROOT } } });
+  const runtime = { env: site.env, deps, checkout: ROOT };
+  ctx.cli = (args) => runCli([...args, ...(!args.includes('--target') ? ['--target', 'test'] : []), '--actor', 'uat:held'], {
+    delegates: { heldRuntime: runtime, gateContent: (db, opts) => gateContent(db, opts, runtime) },
+  });
   ctx.make = async ({ slot = 1, topic = 'Dinner Spots', release = at(2), slug = `held-dinner-${slot}`, week = WEEK } = {}) => {
     const live = await store.readLive(h.db);
     const records = (name) => live.datasets[name].records;
@@ -251,7 +254,7 @@ test('missed Wednesday closes; Sunday/next Monday expiry and rollback do not con
   assert.equal((await oldStore.readLive(x.db)).datasets.businesses.records.some((b) => b.slug === 'rollback-proof'), true);
 });
 
-test('operator close accepts stuck preparing, target-bound; generic prepare cannot claim an ordinary row', async (t) => {
+test('operator close accepts stuck preparing and refuses a wrong target', async (t) => {
   const x = await fixture(t);
   const work = await x.make();
   x.crash('held:inserted');
@@ -262,6 +265,89 @@ test('operator close accepts stuck preparing, target-bound; generic prepare cann
   assert.equal((await x.cli(['held-close', '--submission', String(id), '--reason', 'held-cancelled'])).result.state, 'rejected');
   assert.equal((await cadence.unresolvedAttempts(x.db, { target: 'test', lane: 'content' })).length, 0);
 });
+
+test('admission refuses the same intent held in the other slot', async (t) => {
+  const x = await fixture(t);
+  await x.prepare(await x.make());
+  const duplicate = await x.make({ slot: 2, topic: 'Dinner Spots', slug: 'duplicate-held-intent' });
+  const before = (await store.readLive(x.db)).snapshot_id;
+  await assert.rejects(x.cli(duplicate.args), /held intent occupied/);
+  assert.equal((await x.db.query('select submission_id from content.cadence_attempts where idempotency_key=$1', [duplicate.key])).rows[0].submission_id, null);
+  assert.equal((await x.db.query("select count(*)::int as n from content.submissions where state in ('preparing','prepared')")).rows[0].n, 1);
+  assert.equal((await store.readLive(x.db)).snapshot_id, before);
+});
+
+test('admission refuses a held prepare when two blogs are already published this week', async (t) => {
+  const x = await fixture(t);
+  const work = await x.make();
+  const post = (await store.readLive(x.db)).datasets.posts.records.find((post) => post.category !== 'news');
+  for (const slug of ['week-output-one', 'week-output-two']) {
+    await publishDirect(x.db, { kind: 'blog', idempotencyKey: slug, items: [{ dataset: 'posts', key: slug, payload: { ...post, slug, title: slug } }] });
+  }
+  const before = (await store.readLive(x.db)).snapshot_id;
+  await assert.rejects(x.cli(work.args), /weekly blog target already occupied/);
+  assert.equal((await x.db.query('select submission_id from content.cadence_attempts where idempotency_key=$1', [work.key])).rows[0].submission_id, null);
+  assert.equal((await x.db.query("select count(*)::int as n from content.submissions where state in ('preparing','prepared')")).rows[0].n, 0);
+  assert.equal((await store.readLive(x.db)).snapshot_id, before);
+});
+
+for (const outcome of ['failed-before-submit', 'rejected', 'blocked', 'error']) {
+  test(`operator close preserves an existing cadence ${outcome} outcome on never-public held work`, async (t) => {
+    const x = await fixture(t);
+    const work = await x.prepare(await x.make());
+    await x.cli(['cadence', 'outcome', '--idempotency-key', work.key, '--token', work.token, '--outcome', outcome]);
+    const before = (await x.db.query('select * from content.cadence_attempts where idempotency_key=$1', [work.key])).rows[0];
+    const closed = await x.cli(['held-close', '--submission', String(work.id), '--reason', 'held-rolled-back']);
+    assert.equal(closed.result.decision, 'held-rolled-back');
+    assert.deepEqual((await x.db.query('select * from content.cadence_attempts where idempotency_key=$1', [work.key])).rows[0], before, 'existing terminal outcome/timestamps are immutable audit evidence');
+    assert.equal((await x.cli(['held-close', '--submission', String(work.id), '--reason', 'held-rolled-back'])).result.existing, true);
+    assert.equal((await cadence.unresolvedAttempts(x.db, { target: 'test', lane: 'content' })).length, 0);
+    assert.deepEqual(await cadence.consumedFingerprints(x.db, { target: 'test' }), []);
+    const slot = (await x.cli(['cadence', 'status', '--week-start', WEEK])).result.slots[0];
+    assert.equal(slot.state, 'ready');
+    assert.equal(slot.claimed_until, null);
+    assert.equal((await fetch(`${x.site.origin}/blog/${work.slug}`)).status, 404);
+  });
+}
+
+test('expiry closes a preparing row with an already-failed attempt and continues through remaining holds', async (t) => {
+  const x = await fixture(t);
+  const first = await x.make();
+  x.crash('held:inserted');
+  await assert.rejects(x.cli(first.args), /fault:held:inserted/);
+  first.id = (await x.cli(['lookup', '--idempotency-key', first.key])).result.submissionId;
+  const second = await x.prepare(await x.make({ slot: 2, topic: 'Food and Drink' }));
+  await x.cli(['cadence', 'outcome', '--idempotency-key', first.key, '--token', first.token, '--outcome', 'error']);
+  const before = (await x.db.query('select * from content.cadence_attempts where idempotency_key=$1', [first.key])).rows[0];
+  const expire = () => cadence.expireHeld(x.db, { target: 'test', now: at(3), actor: 'uat:expiry' });
+  assert.deepEqual((await expire()).map((r) => [r.submissionId, r.decision]), [[first.id, 'held-expired'], [second.id, 'held-expired']]);
+  assert.deepEqual(await expire(), [], 'repeat expiry cannot wedge on the previously failed attempt');
+  assert.deepEqual((await x.db.query('select * from content.cadence_attempts where idempotency_key=$1', [first.key])).rows[0], before);
+  assert.equal((await cadence.unresolvedAttempts(x.db, { target: 'test', lane: 'content' })).length, 0);
+  assert.deepEqual(await cadence.consumedFingerprints(x.db, { target: 'test' }), []);
+});
+
+for (const state of ['preparing', 'prepared']) {
+  test(`generic gate expires ${state} work after its date before refusing held mode`, async (t) => {
+    const x = await fixture(t);
+    const work = await x.make();
+    if (state === 'prepared') await x.prepare(work);
+    else {
+      x.crash('held:inserted');
+      await assert.rejects(x.cli(work.args), /fault:held:inserted/);
+      work.id = (await x.cli(['lookup', '--idempotency-key', work.key])).result.submissionId;
+    }
+    await assert.rejects(x.cli(['gate', '--submission', String(work.id)]), /held submission requires prepare\/release/);
+    x.now(at(3));
+    const result = await x.cli(['gate', '--submission', String(work.id)]);
+    assert.equal(result.exitCode, 2);
+    assert.equal(result.result.state, 'rejected');
+    assert.equal(result.result.decision, 'held-expired');
+    assert.equal((await cadence.unresolvedAttempts(x.db, { target: 'test', lane: 'content' })).length, 0);
+    assert.equal((await x.cli(['cadence', 'preflight'])).result.ready, true);
+    assert.equal((await fetch(`${x.site.origin}/blog/${work.slug}`)).status, 404);
+  });
+}
 
 for (const outcome of ['repair', 'error', 'validation']) {
   test(`preparing ${outcome} transition retains private revisions and terminal ownership`, async (t) => {

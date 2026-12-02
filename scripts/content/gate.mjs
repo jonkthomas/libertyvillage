@@ -416,13 +416,13 @@ export async function gateContent(db, opts, { env = process.env, deps = {}, chec
   const rt = { slack, onPhase };
   const initial = (await getSubmission(db, id)).submission;
   if (initial.target !== db.target) throw new StateError('target mismatch');
-  if (['preparing', 'prepared'].includes(initial.state) && mode === 'gate') throw new StateError('held submission requires prepare/release');
-  if (mode !== 'gate' && !initial.held_binding) throw new StateError('held submission required');
-  if (mode === 'release' && initial.state === 'preparing') throw new StateError('held submission not prepared');
   const now = new Date((deps.clock ?? Date.now)());
   if (['preparing', 'prepared'].includes(initial.state) && new Date(initial.release_at).toISOString().slice(0, 10) < now.toISOString().slice(0, 10)) {
     return { result: await closeHeld(db, { submissionId: id, target: db.target, actor, reason: 'held-expired' }), exitCode: 2 };
   }
+  if (['preparing', 'prepared'].includes(initial.state) && mode === 'gate') throw new StateError('held submission requires prepare/release');
+  if (mode !== 'gate' && !initial.held_binding) throw new StateError('held submission required');
+  if (mode === 'release' && initial.state === 'preparing') throw new StateError('held submission not prepared');
   rt.mode = mode;
   rt.cadenceToken = opts.token;
   rt.policyIdentity = heldPolicyIdentity();
