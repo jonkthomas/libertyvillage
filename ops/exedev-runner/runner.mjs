@@ -426,7 +426,8 @@ async function loadAlertModules() {
 }
 
 export async function alertFailure(args, fetchImpl = fetch) {
-  const { webhook, stateFile, log, now = new Date() } = args;
+  const { webhook, stateFile, log, now = new Date(), receiptStateFile = '/var/lib/lv-ops-fixer/notification-receipts.json' } = args;
+  const safeLog = (event, details) => { try { log?.(event, details); } catch { /* a failed log must not silence the send */ } };
   try {
     let plan, helpers;
     if (stateFile && !args.codeSuggestion && !args.exhaustedLabel && !args.fallbackJudge) {
@@ -438,12 +439,32 @@ export async function alertFailure(args, fetchImpl = fetch) {
     const text = alertText({ ...args, ...(plan ? {incidentReference:helpers.runnerAlertDetails(plan),
       ...(plan.stage === 'supply' ? {topicSupplyIncident:plan} : {})} : {}) }, await loadPlainEnglish());
     if (plan) {
-      const result = await helpers.deliverIncident({incident:plan,stateFile,webhook,now:new Date(now).toISOString(),
-        send:(url,init)=>fetchImpl(url,{...init,body:JSON.stringify({text})})});
-      const status = result.status === 'already-sent' ? 'sent' : result.status;
-      log?.('incident-receipt',{version:1,target:plan.target,job:plan.job,slot:plan.slot,stage:plan.stage,code:plan.code,
-        status,at:new Date(now).toISOString()});
-      return status === 'sent';
+      const record = (status) => safeLog('incident-receipt',{version:1,target:plan.target,job:plan.job,slot:plan.slot,stage:plan.stage,code:plan.code,status,at:new Date(now).toISOString()});
+      let receipts = [];
+      try { receipts = Object.values(helpers.readState(receiptStateFile).incidents); }
+      catch { safeLog('incident-persistence-failed',{stage:'receipt-read',code:'receipt-unavailable'}); }
+      let attempted = false, accepted = false;
+      const send = async(url,init) => {
+        attempted = true;
+        const response = await fetchImpl(url,{...init,body:JSON.stringify({text})});
+        accepted = response.ok;
+        return response;
+      };
+      try {
+        const result = await helpers.deliverIncident({incident:plan,stateFile,webhook,now:new Date(now).toISOString(),receipts,send});
+        const status = result.status === 'already-sent' ? 'sent' : result.status;
+        record(status);
+        return status === 'sent';
+      } catch {
+        safeLog('incident-persistence-failed',{stage:plan.stage,code:'journal-unavailable'});
+        // A journal failure before any network attempt must not silence the
+        // alert. Never issue a second request after an uncertain/accepted send.
+        if (!attempted && webhook) {
+          try { await send(webhook,{method:'POST',headers:{'content-type':'application/json'},signal:AbortSignal.timeout(10_000)}); } catch { /* outcome stays unknown */ }
+        }
+        record('unknown');
+        return accepted;
+      }
     }
     if (!webhook) return false;
     const response = await fetchImpl(webhook, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text }), signal: AbortSignal.timeout(10_000) });

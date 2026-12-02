@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 import { parseRun } from '../weekly-digest/lib/digest.mjs';
 import { planPass, unitFor } from './policy.mjs';
 import { baseline, evaluateHealth } from '../weekly-digest/lib/health.mjs';
-import { deliverIncident, incidentKey, readState, writeState } from '../weekly-digest/lib/incidents.mjs';
+import { deliverIncident, incidentKey, readState, writeState, SAFE_CODES } from '../weekly-digest/lib/incidents.mjs';
 
 export const LOG_ROOT = '/var/log/lv-runner';
 export const STATE_DIR = '/var/lib/lv-ops-fixer';
@@ -130,6 +130,19 @@ export function initializeFixer(stateDir, now = new Date().toISOString()) {
   return state;
 }
 
+// Root writes this narrow projection; the runner group can read receipts but
+// cannot read or modify the private fixer journal or notifier credentials.
+function publishNotificationReceipts(stateDir, state) {
+  const incidents = Object.fromEntries(Object.values(state.incidents).filter(r => ['sent','unknown','sending'].includes(r.status)).map(r => [incidentKey(r), {
+    target:r.target,job:r.job,slot:r.slot,stage:r.stage,status:r.status,at:r.at,
+    code:SAFE_CODES.has(r.code)?r.code:'technical-failure',
+  }]));
+  const file = path.join(stateDir,'notification-receipts.json'), temporary = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(temporary,JSON.stringify({version:1,incidents})+'\n',{mode:0o640});
+  fs.chownSync(temporary,-1,fs.statSync(stateDir).gid);
+  fs.renameSync(temporary,file);
+}
+
 /** Retry notification separately from action history, without another job start. */
 export async function notifyFixer({ stateDir, now, records = [], history = [], runs = [], incidents = [], receipts = [],
   webhook = process.env.SLACK_WEBHOOK_URL, deliver = deliverIncident, installedAt = now, activeTerminals = null }) {
@@ -187,7 +200,9 @@ export async function notifyFixer({ stateDir, now, records = [], history = [], r
   writeState(stateFile, state);
   const results = [];
   for (const incident of pending.values()) results.push(await deliver({ incident, stateFile, webhook, now, receipts: remote }));
-  const remaining = Object.values(readState(stateFile).incidents).filter((r) => ['unsent', 'sending', 'unknown'].includes(r.status) && !r.closedAt);
+  const current = readState(stateFile);
+  publishNotificationReceipts(stateDir,current);
+  const remaining = Object.values(current.incidents).filter((r) => ['unsent', 'sending', 'unknown'].includes(r.status) && !r.closedAt);
   return { results, ok: remaining.length === 0 };
 }
 

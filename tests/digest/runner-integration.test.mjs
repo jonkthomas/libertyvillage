@@ -10,6 +10,7 @@ import { createWorld } from '../runner/fake-cadence.mjs';
 import { parseRun, buildModel } from '../../ops/weekly-digest/lib/digest.mjs';
 import { notifyFixer } from '../../ops/ops-fixer/fixer.mjs';
 import { deliverIncident } from '../../ops/weekly-digest/lib/incidents.mjs';
+import { runnerAlertPlan, runnerAlertDetails } from '../../ops/weekly-digest/lib/runner-alert-contract.mjs';
 
 const ROOT=fileURLToPath(new URL('../../',import.meta.url));
 const NOW=new Date('2026-12-02T11:00:00Z');
@@ -130,4 +131,59 @@ test('pre-checkout standalone command loads installed alert helpers and persists
     assert.equal(code,1);
   }
   assert.equal(r.messages.length,1);const run=readRun(root,'weekly-blog','20261202-command');assert.equal(run.terminalReceipt.status,'failure');assert.equal(run.incidentReceipts.at(-1).status,'sent');
+});
+test('corrupt and unwritable runner journals fall back once and log unknown persistence receipts',async(t)=>{
+  const r=await receiver(t),root=fixture();
+  const corrupt=path.join(root,'corrupt.json');fs.writeFileSync(corrupt,'invalid-json');
+  const blocked=path.join(root,'not-a-directory');fs.writeFileSync(blocked,'fixture');
+  for(const [index,stateFile] of [corrupt,path.join(blocked,'incidents.json')].entries()) {
+    const rows=[];
+    assert.equal(await alertFailure({webhook:r.webhook,stateFile,target:'production',job:'weekly-blog',slot:`20261202-persistence-${index}`,reason:'gate blocked or rejected',log:(event,details)=>rows.push({event,...details})}),true);
+    assert.ok(rows.some(row=>row.event==='incident-persistence-failed'));
+    assert.equal(rows.find(row=>row.event==='incident-receipt').status,'unknown');
+  }
+  assert.equal(r.messages.length,2);
+});
+test('post-send persistence failure never sends twice; a failed success-path notice never blocks main',async(t)=>{
+  const r=await receiver(t),root=fixture(),stateFile=path.join(root,'incidents.json'),rows=[];
+  const sent=await alertFailure({webhook:r.webhook,stateFile,target:'production',job:'weekly-blog',slot:'20261202-after-send',reason:'gate blocked or rejected',log:(event,details)=>rows.push({event,...details})},async(...args)=>{
+    const response=await fetch(...args);fs.writeFileSync(stateFile,'corrupt-after-send');return response;
+  });
+  assert.equal(sent,true);assert.equal(r.messages.length,1);assert.ok(rows.some(row=>row.event==='incident-persistence-failed'));
+  const deps=options(root,r.webhook,async()=>({cadenceMet:false,contentCount:1}));
+  fs.mkdirSync(deps.stateRoot);fs.writeFileSync(path.join(deps.stateRoot,'incidents.json'),'broken');
+  deps.fetch=async()=>{throw new Error('unavailable receiver');};
+  await main(['weekly-blog','staging','20261202-unavailable-notice'],deps);
+  const events=fs.readFileSync(path.join(deps.logRoot,'weekly-blog-staging-20261202-unavailable-notice.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
+  assert.ok(events.some(row=>row.event==='success'));assert.ok(events.some(row=>row.event==='terminal-receipt'&&row.status==='success'));
+  assert.ok(events.some(row=>row.event==='incident-persistence-failed'));
+});
+test('fixer-delivered unsent supply receipt is re-read before the runner observes the episode again',async(t)=>{
+  const r=await receiver(t),root=fixture(),fixer=path.join(root,'fixer'),rows=[];
+  const args={webhook:null,stateFile:path.join(root,'runner.json'),receiptStateFile:path.join(fixer,'notification-receipts.json'),target:'production',job:'topic-discovery',slot:'20261202-supply-retry',now:NOW,
+    topicSupplyIncident:{id:'topic-supply:production:fixed',target:'production',state:'open',code:'TOPIC_SUPPLY_LOW',normal:7,rejected:{}},log:(event,details)=>rows.push({event,...details})};
+  assert.equal(await alertFailure(args),false);
+  const receipt=rows.find(row=>row.event==='incident-receipt');
+  const parsed=parseRun('topic-discovery-production-20261202-supply-retry.jsonl',[
+    {event:'start',at:NOW.toISOString(),target:'production',job:'topic-discovery',slot:'20261202-supply-retry'},receipt,
+    {event:'success',at:NOW.toISOString()},
+  ].map(JSON.stringify).join('\n'));
+  assert.equal(parsed.incidentReceipts[0].code,'low-supply');
+  assert.equal((await notifyFixer({stateDir:fixer,now:NOW.toISOString(),installedAt:'2026-12-01T00:00:00Z',runs:[parsed],webhook:r.webhook})).ok,true);
+  assert.equal(r.messages.length,1);assert.match(r.messages[0].text,/supply: low-supply/);
+  const file=path.join(fixer,'notification-receipts.json');assert.equal(fs.statSync(file).mode&0o777,0o640);
+  assert.equal(fs.statSync(file).gid,fs.statSync(fixer).gid);
+  for(let repeat=0;repeat<2;repeat++)assert.equal(await alertFailure({...args,webhook:r.webhook}),true);
+  assert.equal(r.messages.length,1);
+});
+test('unknown operation/errorCode are allowlisted in both the plan and final renderer',async(t)=>{
+  const r=await receiver(t),root=fixture();
+  const cliFailure={operation:'PRIVATE_OPERATION_MARKER',errorCode:'PRIVATE_ERROR_MARKER',elapsedMs:99,errorEnvelope:{message:'PRIVATE_ENVELOPE_MARKER'}};
+  const plan=runnerAlertPlan({target:'production',job:'weekly-blog',slot:'20261202-allowlist',terminal:'failure',cliFailure});
+  assert.equal(plan.operation,'unknown');assert.equal(plan.errorCode,'unknown');
+  const forged=runnerAlertDetails({...plan,...cliFailure});assert.match(forged,/Operation unknown; elapsed 99ms; code unknown/);assert.doesNotMatch(forged,/PRIVATE_/);
+  assert.equal(await alertFailure({webhook:r.webhook,stateFile:path.join(root,'incidents.json'),target:'production',job:'weekly-blog',slot:'20261202-allowlist',cliFailure}),true);
+  assert.match(r.messages[0].text,/Operation unknown; elapsed 99ms; code unknown/);assert.doesNotMatch(r.messages[0].text,/PRIVATE_/);
+  const known=runnerAlertPlan({target:'production',job:'weekly-blog',slot:'20261202-known',terminal:'failure',cliFailure:{operation:'cadence-preflight',errorCode:'PG_CONNECT_TIMEOUT',elapsedMs:10001}});
+  assert.equal(known.operation,'cadence-preflight');assert.equal(known.errorCode,'PG_CONNECT_TIMEOUT');
 });

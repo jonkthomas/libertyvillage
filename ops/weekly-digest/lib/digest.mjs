@@ -7,6 +7,7 @@ import { explain, normalizeCode, jobName, siteName } from './plain-english.mjs';
 import { rejectionEvent, precheckCandidates } from './precheck-candidates.mjs';
 import { fixerSlackLine } from './fixer-section.mjs';
 import { refreshRow, refreshedThisWeek } from './refreshed.mjs';
+import { SAFE_CODES } from './incidents.mjs';
 
 export const TORONTO_TZ = 'America/Toronto';
 
@@ -157,7 +158,7 @@ export function parseRun(fileName, text) {
       if ([ev.target, ev.job, ev.slot, ev.stage].every(label) && ['sent', 'unsent', 'unknown', 'sending'].includes(ev.status)
         && typeof ev.at === 'string' && Number.isFinite(Date.parse(ev.at))) {
         (run.incidentReceipts ??= []).push({ version: 1, target: ev.target, job: ev.job, slot: ev.slot,
-          stage: ev.stage, at: ev.at, status: ev.status, code: 'technical-failure' });
+          stage: ev.stage, at: ev.at, status: ev.status, code: SAFE_CODES.has(ev.code) ? ev.code : 'technical-failure' });
       }
     } else if (ev.event === 'news-decision') {
       const code = (value) => typeof value === 'string' && /^[a-z0-9_-]{1,64}$/i.test(value) ? value : null;

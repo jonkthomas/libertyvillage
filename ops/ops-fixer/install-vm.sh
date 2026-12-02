@@ -45,7 +45,7 @@ while IFS= read -r rel; do
   install -m 0644 "$SRC/$rel" "$DEST/$rel"
 done <<< "$files"
 [[ $code_only == true ]] && { echo "installed code into $DEST"; exit 0; }
-install -d -m 0750 /var/lib/lv-ops-fixer
+install -d -m 0750 -o root -g lv-runner /var/lib/lv-ops-fixer
 node "$DEST/ops-fixer/fixer.mjs" --baseline
 install -m 0644 "$SRC/ops-fixer/systemd/lv-ops-fixer.service" "$SRC/ops-fixer/systemd/lv-ops-fixer.timer" /etc/systemd/system/
 systemctl daemon-reload
