@@ -297,6 +297,7 @@ for (const outcome of ['failed-before-submit', 'rejected', 'blocked', 'error']) 
     const work = await x.prepare(await x.make());
     await x.cli(['cadence', 'outcome', '--idempotency-key', work.key, '--token', work.token, '--outcome', outcome]);
     const before = (await x.db.query('select * from content.cadence_attempts where idempotency_key=$1', [work.key])).rows[0];
+    const slotBefore = (await x.cli(['cadence', 'status', '--week-start', WEEK])).result.slots[0];
     const closed = await x.cli(['held-close', '--submission', String(work.id), '--reason', 'held-rolled-back']);
     assert.equal(closed.result.decision, 'held-rolled-back');
     assert.deepEqual((await x.db.query('select * from content.cadence_attempts where idempotency_key=$1', [work.key])).rows[0], before, 'existing terminal outcome/timestamps are immutable audit evidence');
@@ -304,11 +305,22 @@ for (const outcome of ['failed-before-submit', 'rejected', 'blocked', 'error']) 
     assert.equal((await cadence.unresolvedAttempts(x.db, { target: 'test', lane: 'content' })).length, 0);
     assert.deepEqual(await cadence.consumedFingerprints(x.db, { target: 'test' }), []);
     const slot = (await x.cli(['cadence', 'status', '--week-start', WEEK])).result.slots[0];
-    assert.equal(slot.state, 'ready');
-    assert.equal(slot.claimed_until, null);
+    assert.deepEqual(slot, slotBefore, 'already-terminal closure must not change any reservation');
     assert.equal((await fetch(`${x.site.origin}/blog/${work.slug}`)).status, 404);
   });
 }
+
+test('closing an already-terminal held attempt preserves a newer reservation before recordAttempt', async (t) => {
+  const x = await fixture(t);
+  const work = await x.prepare(await x.make());
+  await x.cli(['cadence', 'outcome', '--idempotency-key', work.key, '--token', work.token, '--outcome', 'error']);
+  await cadence.releaseSlot(x.db, work.ref, work.token);
+  const other = await cadence.reserveSlot(x.db, { ...work.ref, owner: 'new-claimant' });
+  const before = (await x.db.query('select * from content.cadence_slots where target=$1 and week_start_utc=$2 and lane=$3 and slot_number=$4', ['test', WEEK, 'content', 1])).rows[0];
+  await x.cli(['held-close', '--submission', String(work.id), '--reason', 'held-rolled-back']);
+  assert.deepEqual((await x.db.query('select * from content.cadence_slots where target=$1 and week_start_utc=$2 and lane=$3 and slot_number=$4', ['test', WEEK, 'content', 1])).rows[0], before);
+  await cadence.renewSlot(x.db, work.ref, other.token);
+});
 
 test('expiry closes a preparing row with an already-failed attempt and continues through remaining holds', async (t) => {
   const x = await fixture(t);

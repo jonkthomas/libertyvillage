@@ -250,6 +250,18 @@ test('storage-invalid or backdated drafts fail before the content submit handoff
   assert.ok(checkDraftAgainstPack(backdated, pack, { ...inputs, requireRealDate: true }).errors.includes('draft-must-use-real-publish-date'));
 });
 
+test('planned publication validates the future draft date while source evidence keeps the actual clock', (t) => {
+  const root = tempRoot(t);
+  const pack = buildSourcePack({ topic: 'Liberty Village Happy Hour', businesses, posts, services, topics, now }).pack;
+  const publicationAt = new Date('2026-09-30T11:00:00.000Z');
+  const planned = { ...draft(root), publishedAt: '2026-09-30', updatedAt: '2026-09-30' };
+  const inputs = { businesses, posts, services, topics, imagePaths: [planned.image], now, publicationAt, requireRealDate: true };
+  assert.equal(checkDraftAgainstPack(planned, pack, inputs).ok, true);
+  assert.ok(checkDraftAgainstPack(planned, pack, { ...inputs, now: new Date(now.getTime() - 1) }).errors.includes('future-generated-at'));
+  assert.ok(checkDraftAgainstPack(draft(root), pack, inputs).errors.includes('draft-must-use-real-publish-date'));
+  assert.equal(pack.generatedAt, now.toISOString());
+});
+
 test('imaginary directory and blog links are refused', (t) => {
   const root = tempRoot(t);
   const pack = buildSourcePack({ topic: 'Liberty Village Happy Hour', businesses, posts, services, topics, now }).pack;

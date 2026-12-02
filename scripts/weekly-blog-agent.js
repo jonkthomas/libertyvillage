@@ -59,10 +59,21 @@ const PREFLIGHT_STOP_REASONS = Object.freeze({
   "missing-topic-or-businesses": "insufficient-sources",
 });
 
+function publicationDate(env, now = new Date()) {
+  if (!env.LV_PLANNED_PUBLICATION_AT) return new Date(now);
+  const due = new Date(env.LV_PLANNED_PUBLICATION_AT);
+  const actual = new Date(now);
+  const week = (date) => { const d = new Date(date); d.setUTCHours(0,0,0,0); d.setUTCDate(d.getUTCDate() - (d.getUTCDay()+6)%7); return d.getTime(); };
+  if (!Number.isFinite(due.getTime()) || due.toISOString() !== env.LV_PLANNED_PUBLICATION_AT || ![1,2].includes(actual.getUTCDay()) ||
+    ![0,3].includes(due.getUTCDay()) || week(due) !== week(actual) || due.getUTCHours() !== 11 || due.getUTCMinutes() || due.getUTCSeconds() || due.getUTCMilliseconds()) throw new Error('invalid planned publication date');
+  return due;
+}
+
 async function runPipeline({ query, env = process.env, root = PROJECT_ROOT, now = new Date() }) {
   // The source-pack module is ESM; this entrypoint remains CommonJS for the runner.
   const { buildSourcePack, canonicalJson, checkDraftAgainstPack, outsideNamesInPack } = await import("./automation/blog-source-pack.mjs");
   const startTime = Date.now();
+  const publishAt = publicationDate(env, now);
   const systemPromptPath = path.join(root, "scripts", "prompts", "weekly-blog-system.md");
   const runLogDir = path.join(root, "tasks", "auto-blog-runs");
   let sourcePack = null;
@@ -87,6 +98,7 @@ async function runPipeline({ query, env = process.env, root = PROJECT_ROOT, now 
   if (env.TOPIC_OVERRIDE) {
     prompt = `OVERRIDE: Skip SEO analysis and topic selection. Generate a blog post about: ${env.TOPIC_OVERRIDE}\n\n${prompt}`;
   }
+  if (env.LV_PLANNED_PUBLICATION_AT) prompt += `\n\nTRUSTED PUBLICATION SCHEDULE: this is private preparation for ${publishAt.toISOString().slice(0,10)}. Set publishedAt and updatedAt to exactly that UTC date. Source capture, evidence age and logs still use the actual current time. Never change the source pack or substitute a clock override.`;
 
   if (env.DRY_RUN === "true") {
     prompt +=
@@ -299,7 +311,7 @@ async function runPipeline({ query, env = process.env, root = PROJECT_ROOT, now 
       const currentBusinesses = readJson(path.join(root, "data", "businesses.json"));
       const currentServices = readJson(path.join(root, "data", "services.json"));
       const currentTopics = readJson(path.join(root, "data", "topics.json"));
-      const checked = checkDraftAgainstPack(newPosts[0], sourcePack, { businesses: currentBusinesses, posts: exportedPosts, services: currentServices, topics: currentTopics, imagePaths: listBlogImages(root), now, requireRealDate: true });
+      const checked = checkDraftAgainstPack(newPosts[0], sourcePack, { businesses: currentBusinesses, posts: exportedPosts, services: currentServices, topics: currentTopics, imagePaths: listBlogImages(root), now, publicationAt: publishAt, requireRealDate: true });
       if (!fs.existsSync(sourcePackPath) || fs.readFileSync(sourcePackPath, "utf8") !== `${canonicalJson(sourcePack)}\n`) {
         checked.errors.push("source-pack-sidecar-changed");
         fs.writeFileSync(sourcePackPath, `${canonicalJson(sourcePack)}\n`);
@@ -391,7 +403,7 @@ async function main() {
   process.exit(result.postWritten && result.stopReason === "post-written" ? 0 : 1);
 }
 
-module.exports = { classifyStopReason, listBlogImages, runPipeline };
+module.exports = { classifyStopReason, listBlogImages, publicationDate, runPipeline };
 if (require.main === module)
   main().catch((err) => {
     console.error("Fatal error:", err);

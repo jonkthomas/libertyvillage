@@ -263,7 +263,7 @@ export async function runCli(argv = process.argv.slice(2), { delegates = {}, env
       }
       case 'held-close': result = await store.closeHeld(db, { submissionId: Number(required(opts.submission, '--submission')), target,
         actor: required(actorFor(opts), '--actor'), reason: required(opts.reason, '--reason') }); break;
-      case 'held-expire': result = await cadence.expireHeld(db, { target, actor: required(actorFor(opts), '--actor') }); break;
+      case 'held-expire': result = await cadence.expireHeld(db, { target, actor: required(actorFor(opts), '--actor'), now: new Date((delegates.heldRuntime?.deps?.clock ?? Date.now)()) }); break;
       case 'gate': { const gateContent=delegates.gateContent ?? (await import('./gate.mjs')).gateContent; ({result,exitCode}=await gateContent(db,opts)); break; }
       case 'deploy': { const deployContent=delegates.deployContent ?? (await import('./deploy.mjs')).deployContent; ({result,exitCode}=await deployContent(db,opts)); break; }
       case 'unpublish': case 'rollback': {

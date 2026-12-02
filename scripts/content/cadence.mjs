@@ -82,7 +82,9 @@ export async function terminalizeHeld(client, submission, outcome) {
   // cadence outcome may have already recorded a terminal failure. Retain that
   // audit receipt while allowing the never-public submission to close/expire.
   if (attempt.outcome === null) await client.query('update content.cadence_attempts set outcome=$2,closed_at=now(),updated_at=now() where idempotency_key=$1', [submission.idempotency_key, outcome]);
-  if (slot.attempt_ordinal === attempt.ordinal && number(slot.submission_id) === number(submission.id)) {
+  // A terminal attempt already released its slot state. A fresh reservation may
+  // now exist even before its next recordAttempt advances the ordinal.
+  if (attempt.outcome === null && slot.attempt_ordinal === attempt.ordinal && number(slot.submission_id) === number(submission.id)) {
     await client.query(`update content.cadence_slots set state='ready',claim_token=null,claim_owner=null,claimed_until=null where ${slotColumns}`, slotValues(ref));
   }
 }

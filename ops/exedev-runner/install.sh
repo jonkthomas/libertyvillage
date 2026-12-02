@@ -1,7 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
-[[ $EUID == 0 ]] || { echo 'run as root' >&2; exit 1; }
 root=$(cd "$(dirname "$0")" && pwd)
+unit_plan() {
+  for file in "$root"/*.timer "$root/lv-runner@.service"; do "$@" install -m 0644 -o root -g root "$file" /etc/systemd/system/; done
+  "$@" systemctl daemon-reload
+  "$@" systemctl disable --now lv-runner-seo-improvements.timer
+  "$@" systemctl disable --now lv-runner-weekly-blog-prepare.timer
+}
+print_command() { printf '%q ' "$@"; printf '\n'; }
+if [[ "${1:-}" == --plan && $# == 1 ]]; then unit_plan print_command; exit 0; fi
+[[ $# == 0 ]] || { echo 'usage: install.sh [--plan]' >&2; exit 2; }
+[[ $EUID == 0 ]] || { echo 'run as root' >&2; exit 1; }
 [[ "$(node --version)" == v22.23.2 ]] || { echo 'Node v22.23.2 required' >&2; exit 1; }
 bash -n "$root/launcher.sh"
 node --check "$root/runner.mjs"
@@ -30,9 +39,8 @@ install -d -m 0750 /etc/sudoers.d
 printf '%s\n' 'lv-runner ALL=(root) NOPASSWD: /usr/local/libexec/lv-runner-generator *' > /etc/sudoers.d/lv-runner-generator
 chmod 0440 /etc/sudoers.d/lv-runner-generator
 visudo -cf /etc/sudoers.d/lv-runner-generator
-for file in "$root"/*.timer "$root/lv-runner@.service"; do install -m 0644 -o root -g root "$file" /etc/systemd/system/; done
-systemctl daemon-reload
 # The refresh loop (seo-improvements job) stays off on every reinstall until its
 # staging proof is accepted (#182, docs/runbooks/refresh-loop.md); go-live enables it by hand.
-systemctl disable --now lv-runner-seo-improvements.timer
+unit_plan command
+echo 'Held preparation timer disabled. Activate only after migration 0010, reviewed runner/CLI, target-bound LV_HELD_PREPARE_ENABLED=1 and separate rollout approval.'
 echo 'Installed runner. Refresh (SEO) timer disabled pending staging acceptance (#182); other timer states unchanged.'

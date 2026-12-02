@@ -1,0 +1,10 @@
+[Unit]
+Description=Prepare this week's two reviewed blog posts privately
+
+[Timer]
+OnCalendar=Mon,Tue *-*-* 14:00:00 UTC
+Persistent=true
+Unit=lv-runner@weekly-blog-prepare:production:scheduled.service
+
+[Install]
+WantedBy=timers.target

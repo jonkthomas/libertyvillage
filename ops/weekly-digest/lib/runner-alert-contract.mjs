@@ -14,7 +14,7 @@ const causes = new Map([
     'cli-conflict','cli-validation','cli-claim','cli-state'].map(code=>[code,code]),
 ]);
 const count = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
-const operations = new Set(['cadence','refresh','migrate','seed','submit','gate','deploy','unpublish','rollback','gc-assets','reset','export','lookup','show','list','pending','stats','restore-snapshot','verify-parity','history','unknown-cli',
+const operations = new Set(['cadence','refresh','migrate','seed','submit','gate','prepare','release','held-close','held-expire','deploy','unpublish','rollback','gc-assets','reset','export','lookup','show','list','pending','stats','restore-snapshot','verify-parity','history','unknown-cli',
   ...['preflight','reserve-budget','reserve','renew','release','attempt','attach','outcome','count','consumed','unresolved','evidence-claim','evidence-get','evidence-list','evidence-unresolved','evidence-state','evidence-retry','current-live','evidence-live','deadline','deliver-alerts','status'].map(s=>`cadence-${s}`),
   ...['evaluate','plan','reserve','submit','close','rollback','list'].map(s=>`refresh-${s}`)]);
 const errorCodes = new Set(['PG_CONNECT_TIMEOUT','Error','ETIMEDOUT','ECONNRESET','ENOTFOUND','EAI_AGAIN',

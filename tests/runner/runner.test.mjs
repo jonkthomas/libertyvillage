@@ -12,7 +12,7 @@ const dirname = path.dirname(fileURLToPath(import.meta.url));
 const owned = path.resolve(dirname, '../../ops/exedev-runner');
 const read = (name) => fs.readFileSync(path.join(owned, name), 'utf8');
 
-test('six regular UTC jobs plus opt-in backfill have approved schedules; roundup has no timer', () => {
+test('regular UTC jobs plus disabled held preparation and opt-in backfill have approved schedules; roundup has no timer', () => {
   assert.equal(JOBS['weekly-roundup'].calendar, null);
   assert.equal(JOBS['weekly-roundup'].stagingOnly, true);
   assert.equal(fs.existsSync(path.join(owned, 'lv-runner-weekly-roundup.timer')), false, 'on-demand only: no timer unit');
@@ -24,6 +24,7 @@ test('six regular UTC jobs plus opt-in backfill have approved schedules; roundup
     news: '*-*-* 12:17:00 UTC',
     'weekly-growth-report': 'Thu *-*-* 10:37:00 UTC',
     'weekly-blog': 'Sun,Wed *-*-* 11:00:00 UTC',
+    'weekly-blog-prepare': 'Mon,Tue *-*-* 14:00:00 UTC',
     'october-blog-backfill': '*-*-* 15:37:00 UTC',
   });
   for (const [job, spec] of timed) {
@@ -43,7 +44,7 @@ test('on-demand and timer enter the same service and each scheduled occurrence g
 test('cadence start week comes only from the target-specific runner env file', () => {
   const launcher = read('launcher.sh');
   assert.match(launcher, /for file in \/etc\/lv-runner\.env "\/etc\/lv-runner-\$\{target\}\.env"; do/);
-  assert.match(launcher, /\[\[ "\$file" != "\/etc\/lv-runner-\$\{target\}\.env" \]\] \|\| unset CADENCE_START_ISO_WEEK\s+set -a; source "\$file"/);
+  assert.match(launcher, /\[\[ "\$file" != "\/etc\/lv-runner-\$\{target\}\.env" \]\] \|\| unset CADENCE_START_ISO_WEEK LV_HELD_PREPARE_ENABLED\s+set -a; source "\$file"/);
   assert.equal(failureReason(new Error('invalid cadence start week')), 'invalid cadence start week');
 });
 
