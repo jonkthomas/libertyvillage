@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { readGeneratorRelay } from '../../ops/exedev-runner/runner.mjs';
+import { parseGeneratorDiagnostic, readGeneratorRelay } from '../../ops/exedev-runner/runner.mjs';
 
 const owned = path.join(path.dirname(fileURLToPath(import.meta.url)), '../../ops/exedev-runner');
 const launcher = fs.readFileSync(path.join(owned, 'launcher.sh'), 'utf8');
@@ -17,6 +17,17 @@ const SLOT = 'relay-test-slot';
 const REFUSAL = '{"postWritten":false,"stopReason":"unsupported-grounding"}';
 const TRAILER = (outcome) => `\n=== Pipeline Complete ===\nSuccess: true\n[outcome] ${outcome}\nCost: $0.1\nTurns: 3\nDuration: 9.0s\nLog saved: /x.json\n`;
 const PROSE = '[agent] Candidate Name at 1 Private Rd is pet-friendly sk-PRIVATE\n[tool_use] Bash\nPipeline error: https://serpapi.com/?api_key=sk-PRIVATE\n';
+
+test('every helper validation code is accepted by the runner without accepting private diagnostics', () => {
+  const python = fs.readFileSync(path.join(owned, 'generator_diag.py'), 'utf8');
+  const vocabulary = /VALIDATION_CODES = frozenset\(\{([\s\S]*?)\}\)/.exec(python);
+  assert.ok(vocabulary, 'helper declares a fixed validation vocabulary');
+  for (const [, code] of vocabulary[1].matchAll(/'([^']+)'/g)) {
+    const record = { postWritten: false, stopReason: 'unsupported-grounding', validationCodes: [code] };
+    assert.deepEqual(parseGeneratorDiagnostic(`${JSON.stringify(record)}\n`), record, code);
+  }
+  assert.equal(parseGeneratorDiagnostic(`${JSON.stringify({ postWritten: false, stopReason: 'unsupported-grounding', validationCodes: ['PRIVATE ARTICLE TEXT'] })}\n`), null);
+});
 
 function sandbox(t) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'lv-relay-'));
