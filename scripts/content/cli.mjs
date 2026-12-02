@@ -108,7 +108,7 @@ export async function runCli(argv = process.argv.slice(2), { delegates = {}, env
     console.error(JSON.stringify({target:{db:null,host:null}}));
     return { result:await restoreSnapshot({from:required(opts.from,'--from'),root:required(opts.root,'--root')}),exitCode:0 };
   }
-  const mutators = new Set(['migrate','seed','submit','gate','deploy','unpublish','rollback','gc-assets','reset']);
+  const mutators = new Set(['migrate','seed','submit','gate','prepare','release','held-close','held-expire','deploy','unpublish','rollback','gc-assets','reset']);
   const cadenceMutators = new Set(['reserve','renew','release','attempt','attach','outcome','deadline','deliver-alerts','evidence-claim','evidence-state','evidence-retry']);
   if (command === 'cadence' && cadenceMutators.has(argv[1])) mutators.add('cadence');
   if (command === 'refresh' && argv[1] !== 'list') mutators.add('refresh');
@@ -247,6 +247,17 @@ export async function runCli(argv = process.argv.slice(2), { delegates = {}, env
       case 'stats': { result=await store.stats(db); result.warn=result.projectBytes>350*1024*1024; if (opts.alert && result.warn && process.env.SLACK_WEBHOOK_URL) await fetch(process.env.SLACK_WEBHOOK_URL,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({text:formatStorageAlert({ projectBytes: result.projectBytes })})}); break; }
       case 'gc-assets': result=await gcAssets(db,opts); break;
       case 'submit': { const submitContent=delegates.submitContent ?? (await import('./submit.mjs')).submitContent; ({result,exitCode}=await submitContent(db,opts)); break; }
+      case 'prepare': {
+        const { prepareContent } = await import('./gate.mjs');
+        ({ result, exitCode } = await prepareContent(db, opts, delegates.heldRuntime)); break;
+      }
+      case 'release': {
+        const { releaseContent } = await import('./gate.mjs');
+        ({ result, exitCode } = await releaseContent(db, opts, delegates.heldRuntime)); break;
+      }
+      case 'held-close': result = await store.closeHeld(db, { submissionId: Number(required(opts.submission, '--submission')), target,
+        actor: required(actorFor(opts), '--actor'), reason: required(opts.reason, '--reason') }); break;
+      case 'held-expire': result = await cadence.expireHeld(db, { target, actor: required(actorFor(opts), '--actor') }); break;
       case 'gate': { const gateContent=delegates.gateContent ?? (await import('./gate.mjs')).gateContent; ({result,exitCode}=await gateContent(db,opts)); break; }
       case 'deploy': { const deployContent=delegates.deployContent ?? (await import('./deploy.mjs')).deployContent; ({result,exitCode}=await deployContent(db,opts)); break; }
       case 'unpublish': case 'rollback': {

@@ -23,6 +23,78 @@ export function weekStartUtc(date) {
   value.setUTCDate(value.getUTCDate() - (value.getUTCDay() + 6) % 7);
   return value.toISOString().slice(0, 10);
 }
+
+// Holds outlive the runner's <=3600s lease. Their durable identity is the
+// attached attempt; release must reacquire that SAME slot and present its token.
+async function heldAttempt(client, db, { idempotencyKey, weekStart, slotNumber, token, submissionId }) {
+  const ref = { target: db.target, weekStart, lane: 'content', slotNumber };
+  const slot = await lockedSlot(client, db, ref, token);
+  const attempt = row(await client.query(`select ${dateText} from content.cadence_attempts where idempotency_key=$1 for update`, [idempotencyKey]));
+  if (!attempt || attempt.target !== db.target || attempt.week_start_utc !== weekStart || attempt.lane !== 'content' || attempt.slot_number !== slotNumber ||
+      attempt.ordinal !== slot.attempt_ordinal || attempt.outcome !== null || (submissionId && number(attempt.submission_id) !== number(submissionId))) throw new StateError('held attempt mismatch');
+  return { attempt, slot };
+}
+
+export async function admitHeld(client, db, hold) {
+  const now = dateValue(hold.now ?? new Date());
+  const due = dateValue(hold.releaseAt);
+  if (weekStartUtc(now) !== hold.weekStart || weekStartUtc(due) !== hold.weekStart || due < now || ![0, 3].includes(due.getUTCDay()) || ![1, 2].includes(hold.slotNumber)) throw new ValidationError('held schedule must be this week Wednesday/Sunday');
+  const { attempt } = await heldAttempt(client, db, hold);
+  if (attempt.submission_id || attempt.source_pack_digest !== hold.context?.sourcePack?.fingerprint || !hold.context?.sourcePack?.pack) throw new StateError('held source/attempt mismatch');
+  const occupied = await client.query(`select 1 from content.cadence_attempts a where target=$1 and lane='content' and intent_fingerprint=$2
+    and idempotency_key<>$3 and (outcome is null or outcome in ('published','smoked','consumed','late-smoked') or
+      exists(select 1 from content.submissions s where s.id=a.submission_id and s.held_binding is not null and s.live_seq is not null))`, [db.target, attempt.intent_fingerprint, hold.idempotencyKey]);
+  if (occupied.rowCount) throw new StateError('held intent occupied');
+  const used = await heldWeeklyOccupancy(client, db.target, hold.weekStart);
+  if (used >= 2) throw new StateError('weekly blog target already occupied');
+}
+
+// Include committed/pending-smoke publications: an unknown public result never
+// authorizes a third post. Dataset publication locks serialize the final check.
+async function heldWeeklyOccupancy(client, target, weekStart, excludeId = null, includeHeld = true) {
+  return Number(row(await client.query(`select count(distinct s.id)::int as n from content.submissions s
+    where s.target=$1 and ($3::bigint is null or s.id<>$3) and s.kind='blog' and (
+      ($4 and s.state in ('preparing','prepared') and s.held_binding->>'weekStart'=$2) or
+      (s.state='published' and not exists(select 1 from content.cadence_attempts a where a.submission_id=s.id and a.target=s.target and a.lane='content' and a.slot_number between 101 and 107)
+        and exists(select 1 from content.submission_items i
+        join content.revisions r on r.dataset=i.dataset and r.key=i.key and r.rev=i.published_rev
+        where i.submission_id=s.id and i.dataset='posts' and i.op='insert' and r.payload->>'category' is distinct from 'news'
+          and (r.published_at at time zone 'UTC') >= $2::date and (r.published_at at time zone 'UTC') < $2::date + interval '7 days')))
+    `, [target, weekStart, excludeId, includeHeld])).n);
+}
+
+export async function fenceHeldRelease(client, db, submission, { token, now = new Date() }) {
+  const at = dateValue(now);
+  const due = dateValue(submission.release_at);
+  const { weekStart, slotNumber } = submission.held_binding;
+  if (submission.target !== db.target || weekStartUtc(at) !== weekStart || at < due || at.toISOString().slice(0, 10) !== due.toISOString().slice(0, 10)) throw new StateError('held release not due in its date/week');
+  const { attempt } = await heldAttempt(client, db, { idempotencyKey: submission.idempotency_key, weekStart, slotNumber, token, submissionId: submission.id });
+  if (attempt.source_pack_digest !== submission.context?.sourcePack?.fingerprint) throw new StateError('held source/attempt mismatch');
+  if (await heldWeeklyOccupancy(client, db.target, weekStart, submission.id, false) >= 2) throw new StateError('weekly blog target already met');
+}
+
+export async function terminalizeHeld(client, submission, outcome) {
+  const { weekStart, slotNumber } = submission.held_binding;
+  const ref = { target: submission.target, weekStart, lane: 'content', slotNumber };
+  const slot = row(await client.query(`select ${dateText} from content.cadence_slots where ${slotColumns} for update`, slotValues(ref)));
+  const attempt = row(await client.query('select * from content.cadence_attempts where idempotency_key=$1 for update', [submission.idempotency_key]));
+  if (!slot || !attempt || number(attempt.submission_id) !== number(submission.id) || ![null, outcome].includes(attempt.outcome)) throw new StateError('held attempt cannot close');
+  await client.query('update content.cadence_attempts set outcome=$2,closed_at=now(),updated_at=now() where idempotency_key=$1', [submission.idempotency_key, outcome]);
+  if (slot.attempt_ordinal === attempt.ordinal && number(slot.submission_id) === number(submission.id)) {
+    await client.query(`update content.cadence_slots set state='ready',claim_token=null,claim_owner=null,claimed_until=null where ${slotColumns}`, slotValues(ref));
+  }
+}
+
+export async function expireHeld(db, { target, now = new Date(), actor }) {
+  checkTarget(db, target);
+  const at = dateValue(now);
+  const found = (await db.query(`select id from content.submissions where target=$1 and state in ('preparing','prepared')
+    and (held_binding->>'weekStart' < $2 or (release_at at time zone 'UTC')::date < $3::date) order by id`, [target, weekStartUtc(at), at.toISOString().slice(0, 10)])).rows;
+  const { closeHeld } = await import('./store.mjs');
+  const closed = [];
+  for (const s of found) closed.push(await closeHeld(db, { submissionId: s.id, target, actor, reason: 'held-expired' }));
+  return closed;
+}
 export function isoWeek(date) {
   const value = dateValue(date);
   value.setUTCHours(0, 0, 0, 0);
@@ -295,9 +367,11 @@ export async function recordAttemptOutcome(db, { idempotencyKey, token, outcome,
 export async function consumedFingerprints(db, { target }) {
   checkTarget(db, target);
   // Pending and published attempts are unavailable too: a week rollover must
-  // not spend another idempotency key on the same in-flight intent.
-  return (await db.query(`select distinct intent_fingerprint from content.cadence_attempts
-    where target=$1 and lane='content' and (outcome is null or outcome in ('published','smoked','consumed','late-smoked'))
+  // not spend another idempotency key on the same in-flight intent. Once-public
+  // held work remains unavailable after compensation, without claiming success.
+  return (await db.query(`select distinct intent_fingerprint from content.cadence_attempts a
+    where target=$1 and lane='content' and (outcome is null or outcome in ('published','smoked','consumed','late-smoked') or
+      exists(select 1 from content.submissions s where s.id=a.submission_id and s.held_binding is not null and s.live_seq is not null))
     order by intent_fingerprint`, [target])).rows.map((r) => r.intent_fingerprint);
 }
 
