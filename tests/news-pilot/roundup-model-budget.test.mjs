@@ -65,6 +65,50 @@ test('default reason transport shares six existing 9000-token calls across batch
   assert.equal(result.excluded.filter((item) => item.reason === 'reason-budget').length, 5);
 });
 
+test('reasoning timeout on the sixth call cannot retry into a seventh HTTP request', async (t) => {
+  const calls = transport(t, (_request, n) => {
+    if (n === 6) throw Object.assign(new Error('fixture timeout'), { name: 'AbortError' });
+    return { forms: [] };
+  });
+  const signals = Array.from({ length: 30 }, (_, i) => ({ signalId: `s${i}`, sourceId: 'rv2-lv-bia-events',
+    url: 'https://official.example/events', records: [{ recordId: `r${i}`, text: 'Fixture event.' }] }));
+  const result = await reasonRoundupSignals(signals, { resolved: author, now: '2026-09-29T15:00:00Z' });
+  assert.equal(calls.length, 6);
+  assert.equal(result.modelCalls, 6);
+  assert.equal(result.technicalFailure, true);
+  const failed = result.excluded.filter((item) => item.reason === 'reason-failed');
+  assert.equal(failed.length, 5);
+  assert.ok(failed.every((item) => item.modelFailure === 'timeout_after_180000ms'));
+  assert.ok(calls.every(({ request }) => request.max_tokens === 9000));
+});
+
+test('private-person regeneration uses the 12000-token author cap and fits the six-call ceiling', async (t) => {
+  const refusedId = units[1].identityKey;
+  const safeDraft = { ...draft, units: draft.units.filter((unit) => unit.unitId !== refusedId) };
+  const privateFinding = { findings: [{ unitId: refusedId, person: 'Fixture Resident', problem: 'private-individual' }] };
+  const responses = [draft, { findings: [] }, privateFinding, safeDraft, { findings: [] }, { findings: [] }];
+  const calls = transport(t, (_request, n) => responses[n - 1]);
+  const result = await writeRoundup({ units }, { resolved: author, reviewer });
+  assert.deepEqual(result.refused, [refusedId]);
+  assert.deepEqual(result.draft.units.map((unit) => unit.unitId), [units[0].identityKey, units[2].identityKey]);
+  assert.equal(result.modelCalls, 6);
+  assert.equal(calls.length, 6);
+  assert.deepEqual(calls.map(({ request }) => request.max_tokens), [12_000, 7000, 7000, 12_000, 7000, 7000]);
+  const regenerated = JSON.parse(calls[3].request.messages[1].content);
+  assert.deepEqual(regenerated.units.map((unit) => unit.unitId), [units[0].identityKey, units[2].identityKey]);
+});
+
+test('risk revision uses the 12000-token author cap within the shared writer ceiling', async (t) => {
+  const risk = { findings: [{ unitId: units[0].identityKey, problem: 'tone', fix: 'neutral wording' }] };
+  const responses = [draft, { findings: [] }, risk, draft];
+  const calls = transport(t, (_request, n) => responses[n - 1]);
+  const result = await writeRoundup({ units }, { resolved: author, reviewer });
+  assert.equal(result.modelCalls, 4);
+  assert.equal(calls.length, 4);
+  assert.deepEqual(calls.map(({ request }) => request.max_tokens), [12_000, 7000, 7000, 12_000]);
+  assert.match(calls[3].request.messages[0].content, /^Revise only flagged sentences; preserve surviving IDs/);
+});
+
 test('ARK remains code-blocked for author, reasoner, explicit critic and reviewer selection', async (t) => {
   const calls = transport(t, () => { throw new Error('blocked provider must not reach HTTP'); });
   const ark = resolved('byteplus-ark');
