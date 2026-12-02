@@ -176,7 +176,7 @@ function cliOperation(args) {
   const subs = command === 'cadence' ? ['preflight', 'reserve-budget', 'reserve', 'renew', 'release', 'attempt', 'attach', 'outcome', 'count', 'consumed', 'unresolved', 'evidence-claim', 'evidence-get', 'evidence-list', 'evidence-unresolved', 'evidence-state', 'evidence-retry', 'current-live', 'evidence-live', 'deadline', 'deliver-alerts', 'status']
     : command === 'refresh' ? ['evaluate', 'plan', 'reserve', 'submit', 'close', 'rollback', 'list'] : [];
   if (subs.includes(args[2])) return `${command}-${args[2]}`;
-  return ['cadence', 'refresh', 'migrate', 'seed', 'submit', 'gate', 'deploy', 'unpublish', 'rollback', 'gc-assets', 'reset', 'export', 'lookup', 'show', 'list', 'pending', 'stats', 'restore-snapshot', 'parity'].includes(command) ? command : 'unknown-cli';
+  return ['cadence', 'refresh', 'migrate', 'seed', 'submit', 'gate', 'deploy', 'unpublish', 'rollback', 'gc-assets', 'reset', 'export', 'lookup', 'show', 'list', 'pending', 'stats', 'restore-snapshot', 'verify-parity', 'history'].includes(command) ? command : 'unknown-cli';
 }
 
 export function classifyCliFailure(binary, args, result, env = process.env) {
@@ -202,7 +202,7 @@ export function classifyCliFailure(binary, args, result, env = process.env) {
   // pg-pool replaces a timed-out handshake with Error (no SQLSTATE/code).
   // A generic ETIMEDOUT or a statement timeout is insufficient evidence.
   const connectTimeout = payload?.error === 'Error' && payload.message === 'Connection terminated due to connection timeout'
-    || payload?.error === 'ETIMEDOUT' && typeof payload.message === 'string' && /^connect ETIMEDOUT(?:\s|$)/.test(payload.message);
+    || operation === 'cadence-preflight' && payload?.error === 'ETIMEDOUT' && typeof payload.message === 'string' && /^connect ETIMEDOUT(?:\s|$)/.test(payload.message);
   let classification = connectTimeout ? ['cli-db-connect-timeout', `inspect-${operation}`]
     : typeof payload?.error === 'string' ? classes.get(payload.error) : null;
   if (!classification && payload?.error === 'Error' && typeof payload.message === 'string' && payload.message.length <= 2048) {

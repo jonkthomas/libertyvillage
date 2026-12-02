@@ -26,6 +26,20 @@ const connectTimeout = (operation = ['cadence', 'preflight']) => classifyCliFail
   ['scripts/content/cli.mjs', ...operation], { status: 1, elapsedMs: 10001,
     stdout: JSON.stringify({ error: 'Error', message: 'Connection terminated due to connection timeout' }) });
 
+test('ambiguous connect ETIMEDOUT is DB-specific only in preflight; operation names cover CLI inspection commands', () => {
+  const result = { status: 1, stdout: JSON.stringify({ error: 'ETIMEDOUT', message: 'connect ETIMEDOUT 127.0.0.1:5432' }) };
+  assert.equal(classifyCliFailure(process.execPath, ['scripts/content/cli.mjs', 'cadence', 'preflight'], result).reason, 'cli-db-connect-timeout');
+  for (const operation of ['gate', 'submit']) {
+    const failure = classifyCliFailure(process.execPath, ['scripts/content/cli.mjs', operation], result);
+    assert.equal(failure.reason, 'cli-network', 'HTTP clients can emit the same connect ETIMEDOUT signature');
+    assert.equal(failure.operation, operation);
+    assert.equal(connectTimeout([operation]).reason, 'cli-db-connect-timeout', 'pg-pool-specific signature is distinct');
+  }
+  for (const operation of ['history', 'verify-parity']) {
+    assert.equal(classifyCliFailure(process.execPath, ['scripts/content/cli.mjs', operation], result).operation, operation);
+  }
+});
+
 test('read-only preflight logs the original connect timeout and retries once after 45 seconds', async () => {
   const logs = [], waits = [];
   let calls = 0;
