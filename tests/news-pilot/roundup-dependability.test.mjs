@@ -148,7 +148,7 @@ test('local fixture append → same-week replay writes exactly one canonical edi
   assert.equal(fs.readFileSync(postsFile, 'utf8'), before);
 });
 
-test('paid provider defaults fail closed even with credentials: no model, Serper, Apify or submit refetch call', async (t) => {
+test('paid data defaults fail closed even with credentials: no ARK, Serper, Apify or submit refetch call', async (t) => {
   for (const policy of Object.values(ROUNDUP_PAID_PROVIDERS)) assert.deepEqual(policy, { enabled: false, maxRunUsd: 0, maxWeekUsd: 0 });
   assert.equal(roundupPaidProviderReason('unknown'), 'paid-provider-disabled');
   const root = fixture(t);
@@ -162,14 +162,16 @@ test('paid provider defaults fail closed even with credentials: no model, Serper
     watchList: [{ handle: 'libertyvillagebia', provider: 'apify', enabled: true }] });
   assert.equal(collected.census.instagram.reason, 'paid-provider-disabled');
   assert.equal(collected.census.serper.reason, 'paid-provider-disabled');
-  await assert.rejects(reasonRoundupSignals([{ signalId: 'fixture' }], { env }), /paid-provider-disabled/);
-  await assert.rejects(writeRoundup({ units: [{}] }, { env }), /paid-provider-disabled/);
+  const ark = { ok: true, provider: { id: 'byteplus-ark' } };
+  await assert.rejects(reasonRoundupSignals([{ signalId: 'fixture' }], { env, resolved: ark }), /paid-provider-disabled/);
+  await assert.rejects(writeRoundup({ units: [{}] }, { env, resolved: ark }), /paid-provider-disabled/);
   const file = path.join(root, 'pack.json');
   fs.writeFileSync(file, JSON.stringify({ signals: [{ sourceId: 'ig:libertyvillagebia', post: { shortcode: 'ABCD12345678' } }] }));
   await assert.rejects(runIgRefetch({ pack: file, out: path.join(root, 'refetch.json') }, { env }), /paid-provider-disabled/);
   assert.equal(fs.existsSync(path.join(root, 'refetch.json')), false);
   const { result } = await runRoundupV2({ root, run: root, out: path.join(root, 'held'), now: NOW, dryRun: true }, {
     signals: [{ signalId: 'fixture', sourceId: 'fixture-events' }],
+    reason: (signals, options) => reasonRoundupSignals(signals, { ...options, env, resolved: ark }),
   });
   assert.equal(result.decision, 'hold');
   assert.equal(result.technicalFailure, false);

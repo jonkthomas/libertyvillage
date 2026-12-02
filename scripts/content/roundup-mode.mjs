@@ -7,10 +7,10 @@ export const ROUNDUP_PUBLICATION = Object.freeze({ staging: 'structured-v2', pro
 export const ROUNDUP_OPTIONAL_SOURCES = Object.freeze({ instagram: Object.freeze({ enabled: true, provider: 'apify' }) });
 export const ROUNDUP_MODES = Object.freeze(['census-only', 'structured-v2']);
 
-// A credential is not spend approval. These reviewed-code defaults supersede
-// historical provider allowances; no env flag may enable incremental spending.
+// Incremental paid data providers remain off/$0. Model calls use the existing
+// news per-call limits and fixed edition call ceilings, not this data policy.
 export const ROUNDUP_PAID_PROVIDERS = Object.freeze(Object.fromEntries(
-  ['apify', 'serper', 'byteplus-ark', 'model'].map((provider) => [provider, Object.freeze({
+  ['apify', 'serper', 'byteplus-ark'].map((provider) => [provider, Object.freeze({
     enabled: false, maxRunUsd: 0, maxWeekUsd: 0,
   })]),
 ));
@@ -26,6 +26,12 @@ export function roundupPaidProviderReason(provider) {
 export function assertRoundupPaidProvider(provider) {
   const reason = roundupPaidProviderReason(provider);
   if (reason) throw Object.assign(new Error(`roundup_${reason}:${provider}`), { code: reason });
+}
+
+// ARK is also reachable through the shared model resolver. Keep the same $0
+// block on that route, including explicitly selected authors/reviewers.
+export function assertRoundupModelProvider(resolved) {
+  if (resolved?.provider?.id === 'byteplus-ark') assertRoundupPaidProvider('byteplus-ark');
 }
 
 export function assertRoundupSourceEnv(env, target) {
