@@ -12,26 +12,24 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
 import {
-  trailingWindow, gscWeeks, parseRuns, postedFromSitemap, buildModel, slackMessage,
+  trailingWindow, gscWeeks, parseRuns, postedFromSitemap, buildModel, slackMessage, lastCompletedIsoWeek,
 } from './lib/digest.mjs';
 import { renderHtml } from './lib/render.mjs';
 import { agentInput } from './lib/agent-input.mjs';
 import {
   fetchLedgerOnVm, fetchVmLogs, fetchVmQueue, fetchSitemap, fetchTitles, fetchGsc, gscDelta, vmExec, VM_HOST,
-  fetchVmFixerActions, fetchFixItIssues,
+  fetchVmFixerActions, fetchFixItIssues, fetchWeeklyOutputOnVm,
 } from './lib/fetchers.mjs';
+import { loadMacRoute, deliverDigest, appendMacStage } from './lib/mac-delivery.mjs';
+import { deliverIncident } from './lib/incidents.mjs';
 
 const HOME = os.homedir();
 const INSTALL_DIR = path.join(HOME, '.local', 'share', 'lv-weekly-digest');
 const DEFAULT_OUT = path.join(HOME, '.pi', 'agent', 'spec-decks', 'lv-digest');
 const DEFAULT_BASE = 'https://ofia.tail97aece.ts.net/decks/lv-digest';
-const HERMES = path.join(HOME, '.local', 'bin', 'hermes');
 const VAULT = path.join(HOME, 'Desktop', 'important-coding-projects', 'claude-config', 'secrets', 'pi-tool-vault.env');
 const LOCAL_ENV = path.join(INSTALL_DIR, 'digest.env');
-const SLACK_TARGET = 'slack:C0B6HEAHZT4';
-const SLACK_PROFILE = 'ofia';
 const VM_JSON_DIR = '/var/lib/lv-digest';
 
 const args = process.argv.slice(2);
@@ -90,6 +88,12 @@ async function main() {
   const window = trailingWindow(now);
   const weeks = gscWeeks(now);
   const id = digestId(now);
+  const started = Date.now();
+  const receiptFile = path.join(INSTALL_DIR, 'stage-receipts.jsonl');
+  const executionSlot = new Date(now).toISOString().slice(0, 10);
+  const stage = (job, name, ok, code = null) => {
+    if (!dryRun) appendMacStage(receiptFile, { target: 'production', job, slot: executionSlot, stage: name, at: new Date().toISOString(), status: ok ? 'success' : 'failure', ...(code ? { code } : {}), durationMs: Date.now() - started });
+  };
   log(`digest ${id} window ${window.from} → ${window.to}`);
 
   // 1. VM runner logs (tolerant)
@@ -111,6 +115,9 @@ async function main() {
     try { titles = await fetchTitles(posted.map((p) => p.url)); } catch { /* optional */ }
   }
   log(`posted in window: ${posted.length}`);
+  let output = null;
+  try { output = await fetchWeeklyOutputOnVm(lastCompletedIsoWeek(now)); }
+  catch { notes.push('Published output unavailable; scoreboard is unknown.'); }
 
   // 3. Queue state (timers + hold)
   let queue = { held: null, timers: [], note: 'not fetched' };
@@ -137,8 +144,8 @@ async function main() {
   // 5. Build + render
   const digestUrl = dryRun ? `${baseUrl}/lv-digest-${id}.html (dry run, not published)` : `${baseUrl}/lv-digest-${id}.html`;
   const model = buildModel({
-    generatedAt: new Date().toISOString(),
-    window, runs, posted, titles, queue, gsc, actions, fixer, notes,
+    generatedAt: now.toISOString(),
+    window, runs, posted, titles, queue, gsc, actions, fixer, notes, output,
     links: { digestUrl, repo: 'https://github.com/jonkthomas/libertyvillage' },
   });
   const html = renderHtml(model);
@@ -146,9 +153,9 @@ async function main() {
 
   if (dryRun) {
     fs.mkdirSync(outDir, { recursive: true });
-    fs.writeFileSync(path.join('/tmp', `lv-digest-${id}.html`), html);
-    fs.writeFileSync(path.join('/tmp', `lv-digest-${id}.json`), json);
-    log(`dry run: wrote /tmp/lv-digest-${id}.{html,json} (${html.length} bytes html)`);
+    fs.writeFileSync(path.join(outDir, `lv-digest-${id}.html`), html);
+    fs.writeFileSync(path.join(outDir, `lv-digest-${id}.json`), json);
+    log(`dry run: wrote ${outDir}/lv-digest-${id}.{html,json} (${html.length} bytes html)`);
     console.log(slackMessage(model));
     return 0;
   }
@@ -162,15 +169,26 @@ async function main() {
   fs.writeFileSync(path.join(outDir, 'index.html'),
     renderIndex(fs.readdirSync(outDir)));
   log(`published ${htmlPath}`);
+  stage('digest-producer', 'producer', output !== null, output === null ? 'receipt-missing' : null);
 
-  // 7. Slack post (hermes; bot must be in the channel)
+  // 7. Slack post: independent Mac webhook, async Hermes fallback after known
+  // rejection only. Uncertain remote delivery is retained for operator history.
   let slackOk = true;
   if (!flag('--no-slack')) {
-    try {
-      const msg = slackMessage({ ...model, links: { ...model.links, digestUrl: `${baseUrl}/lv-digest-${id}.html` } });
-      const out = execFileSync(HERMES, ['--profile', SLACK_PROFILE, 'send', '-t', SLACK_TARGET, '--json'], { input: msg, encoding: 'utf8', timeout: 60_000 });
-      log(`slack: ${out.trim().slice(0, 200)}`);
-    } catch (e) { slackOk = false; notes.push(`Slack post failed: ${String(e.message ?? e).slice(0, 200)}`); log(`slack FAILED: ${e.message}`); }
+    const sendStarted = Date.now();
+    let route = {};
+    try { route = loadMacRoute(path.join(INSTALL_DIR, 'mac-notifier.env')); }
+    catch { notes.push('Mac delivery configuration unreadable.'); }
+    const incident = { target: 'production', job: 'digest-delivery', slot: id, stage: 'delivery', code: 'delivery-failed' };
+    const result = await deliverDigest({ text: slackMessage(model), incident, route, stateFile: path.join(INSTALL_DIR, 'digest-delivery.json'), now: now.toISOString() });
+    slackOk = ['sent', 'already-sent'].includes(result.status);
+    stage('digest-delivery', 'delivery', slackOk, slackOk ? null : 'delivery-failed');
+    log(`slack ${result.status}; durationMs=${Date.now() - sendStarted}`);
+    if (!slackOk) {
+      notes.push('Slack delivery failed or unknown; inspect delivery receipts before replay.');
+      // One short failure incident, never a second full digest.
+      await deliverIncident({ incident, stateFile: path.join(INSTALL_DIR, 'health-state/incidents.json'), webhook: route.LV_MAC_SLACK_WEBHOOK_URL, now: now.toISOString() });
+    }
   }
 
   // 8. Push digest JSON to the VM for the fix-it agent
@@ -189,12 +207,13 @@ else
   exit 1
 fi`, { timeoutMs: 60_000 });
       log(`pushed digest JSON to ${VM_HOST}:${VM_JSON_DIR}/lv-digest-latest.json`);
-    } catch (e) { pushOk = false; notes.push(`VM JSON push failed: ${String(e.message ?? e).slice(0, 200)}`); log(`push FAILED: ${e.message}`); }
+    } catch { pushOk = false; notes.push('VM JSON push failed.'); log('push FAILED'); }
+    stage('digest-ingest', 'ingest', pushOk, pushOk ? null : 'delivery-failed');
   }
 
   console.log(`digest: ${baseUrl}/lv-digest-${id}.html`);
   console.log(`notes: ${notes.length ? notes.join(' | ') : 'none'}`);
-  return slackOk && pushOk ? 0 : 1;
+  return slackOk && pushOk && output !== null ? 0 : 1;
 }
 
 main().then((code) => process.exit(code), (e) => { console.error(e); process.exit(2); });

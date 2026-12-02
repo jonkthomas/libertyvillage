@@ -1,0 +1,80 @@
+// Shared incident identity and durable delivery receipts. Never persist a URL,
+// response body or private diagnostic. An ambiguous send is never auto-retried.
+import fs from 'node:fs';
+import path from 'node:path';
+
+export const SAFE_CODES = new Set(['terminal-overdue', 'fixer-overdue', 'observer-unavailable', 'receipt-malformed', 'receipt-missing', 'technical-failure', 'delivery-failed', 'agent-failed', 'publisher-failed', 'low-supply']);
+const label = (v) => typeof v === 'string' && /^[A-Za-z0-9_.:+-]{1,160}$/.test(v);
+export function incidentKey({ target, job, slot, stage }) {
+  if (![target, job, slot, stage].every(label)) throw new Error('invalid incident identity');
+  return JSON.stringify([target, job, slot, stage]);
+}
+export function readState(file, fallback = { version: 1, incidents: {} }) {
+  try {
+    const state = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (state?.version !== 1 || !state.incidents || typeof state.incidents !== 'object' || Array.isArray(state.incidents)) throw new Error('invalid incident state');
+    return state;
+  } catch (error) { if (error.code === 'ENOENT') return structuredClone(fallback); throw error; }
+}
+export function writeState(file, state) {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const temp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(temp, JSON.stringify(state) + '\n', { mode: 0o600 });
+  fs.renameSync(temp, file);
+}
+export function incidentText(incident) {
+  const code = SAFE_CODES.has(incident.code) ? incident.code : 'technical-failure';
+  incidentKey(incident);
+  return `Liberty Village: ${incident.target}/${incident.job}, ${incident.slot}, ${incident.stage}: ${code}. Owner: operator; inspect the private receipts and restore the failed stage. Ref: ${incidentKey(incident)}`;
+}
+
+/** Known rejection/missing route may fall back; timeout/crash stays unknown. */
+export async function deliverIncident({ incident, stateFile, webhook, hermes, now = new Date().toISOString(), receipts = [], send = fetch }) {
+  const key = incidentKey(incident);
+  fs.mkdirSync(path.dirname(stateFile), { recursive: true, mode: 0o700 });
+  const lock = `${stateFile}.lock`;
+  try { fs.mkdirSync(lock, { mode: 0o700 }); }
+  catch (error) { if (error.code === 'EEXIST') return { status: 'unknown', code: 'delivery-in-progress' }; throw error; }
+  try {
+    const state = readState(stateFile);
+    const prior = state.incidents[key];
+    if (receipts.some((r) => { try { return r.status === 'sent' && incidentKey(r) === key; } catch { return false; } }) || prior?.status === 'sent') {
+      state.incidents[key] = { ...incident, code: SAFE_CODES.has(incident.code) ? incident.code : 'technical-failure', at: prior?.at ?? now, status: 'sent' };
+      writeState(stateFile, state);
+      return { status: 'already-sent', key };
+    }
+    if (receipts.some((r) => { try { return ['sending', 'unknown'].includes(r.status) && incidentKey(r) === key; } catch { return false; } })) {
+      state.incidents[key] = { target: incident.target, job: incident.job, slot: incident.slot, stage: incident.stage, at: now, status: 'unknown', code: 'delivery-failed' };
+      writeState(stateFile, state);
+      return { status: 'unknown', key };
+    }
+    if (prior && ['sending', 'unknown'].includes(prior.status)) return { status: 'unknown', key };
+    const record = { target: incident.target, job: incident.job, slot: incident.slot, stage: incident.stage, code: SAFE_CODES.has(incident.code) ? incident.code : 'technical-failure', at: now, status: 'unsent' };
+    const persist = (status, route, messageId) => {
+      state.incidents[key] = { ...record, status, ...(route ? { route } : {}), ...(typeof messageId === 'string' && /^[A-Za-z0-9_.:-]{1,160}$/.test(messageId) ? { messageId } : {}) };
+      writeState(stateFile, state);
+      return { status, key, ...(state.incidents[key].messageId ? { messageId: state.incidents[key].messageId } : {}) };
+    };
+    const text = incidentText(record);
+    let validRoute = false;
+    if (webhook) {
+      try { const u = new URL(webhook); validRoute = u.protocol === 'https:' || (u.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(u.hostname)); } catch { /* missing valid route */ }
+    }
+    if (validRoute) {
+      persist('sending', 'webhook');
+      try {
+        const res = await send(webhook, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }), signal: AbortSignal.timeout(15_000) });
+        if (res.ok) return persist('sent', 'webhook');
+        // A server-side failure can occur after accepting a message.
+        if (res.status >= 500) return persist('unknown', 'webhook');
+      } catch { return persist('unknown', 'webhook'); }
+    }
+    if (hermes) {
+      persist('sending', 'hermes');
+      try { const receipt = await hermes(text); if (receipt?.messageId) return persist('sent', 'hermes', receipt.messageId); }
+      catch { return persist('unknown', 'hermes'); }
+      return persist('unknown', 'hermes');
+    }
+    return persist('unsent');
+  } finally { fs.rmdirSync(lock); }
+}

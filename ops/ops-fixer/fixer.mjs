@@ -14,6 +14,8 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { parseRun } from '../weekly-digest/lib/digest.mjs';
 import { planPass, unitFor } from './policy.mjs';
+import { baseline, evaluateHealth } from '../weekly-digest/lib/health.mjs';
+import { deliverIncident, incidentKey, readState, writeState } from '../weekly-digest/lib/incidents.mjs';
 
 export const LOG_ROOT = '/var/log/lv-runner';
 export const STATE_DIR = '/var/lib/lv-ops-fixer';
@@ -21,19 +23,28 @@ const HOLD = '/etc/lv-runner.hold';
 const MAX_LOG_BYTES = 2 * 1024 * 1024;
 
 /** Parsed runner runs whose log changed in the last `days` days. */
-export function readRuns(logRoot, now, days = 3) {
-  let names = [];
-  try { names = fs.readdirSync(logRoot).filter((f) => f.endsWith('.jsonl')); } catch { return []; }
+export function readRuns(logRoot, now, days = 10) {
+  if (!Number.isFinite(Date.parse(now)) || !Number.isFinite(days) || days < 0) throw new Error('invalid log window');
+  const names = fs.readdirSync(logRoot).filter((f) => f.endsWith('.jsonl'));
   const since = Date.parse(now) - days * 86_400_000;
   const runs = [];
   for (const name of names) {
     const file = path.join(logRoot, name);
-    try {
-      const stat = fs.lstatSync(file);
-      if (!stat.isFile() || stat.mtimeMs < since || stat.size > MAX_LOG_BYTES) continue;
-      const run = parseRun(name, fs.readFileSync(file, 'utf8'));
-      if (run) runs.push(run);
-    } catch { /* unreadable log: the digest reports it */ }
+    const stat = fs.lstatSync(file);
+    if (stat.mtimeMs < since) continue;
+    if (!stat.isFile() || stat.size > MAX_LOG_BYTES) throw new Error('runner receipt unreadable or too large');
+    const text = fs.readFileSync(file, 'utf8');
+    const run = parseRun(name, text);
+    if (!run || run.badLines || !Number.isFinite(Date.parse(run.startedAt))) throw new Error('malformed runner receipt');
+    run.incidentReceipts = text.split('\n').flatMap((line) => {
+      if (!line.trim()) return [];
+      const event = JSON.parse(line);
+      if (event.event !== 'incident-receipt') return [];
+      const receipt = event.incident ?? event;
+      try { incidentKey(receipt); } catch { return []; }
+      return ['sent', 'unsent', 'unknown'].includes(receipt.status) ? [receipt] : [];
+    });
+    runs.push(run);
   }
   return runs;
 }
@@ -56,13 +67,19 @@ function systemctl(args, run = spawnSync) {
 }
 
 /** Production jobs whose timer is enabled, from `systemctl is-enabled lv-runner-<job>.timer`. */
-export function enabledJobs(jobs, run = spawnSync) {
-  return jobs.filter((job) => systemctl(['is-enabled', `lv-runner-${job}.timer`], run).stdout.trim() === 'enabled');
+export function enabledJobs(jobs, run = spawnSync, strict = false) {
+  return jobs.filter((job) => {
+    const result = systemctl(['is-enabled', `lv-runner-${job}.timer`], run);
+    const status = result.stdout.trim() || (result.status === 4 ? 'not-found' : '');
+    if (strict && !['enabled', 'enabled-runtime', 'disabled', 'masked', 'masked-runtime', 'static', 'indirect', 'not-found', 'linked', 'linked-runtime', 'alias', 'generated', 'transient'].includes(status)) throw new Error('timer state unavailable');
+    return status === 'enabled' || status === 'enabled-runtime';
+  });
 }
 
 /** Any lv-runner@ unit active, activating or queued right now. */
-export function runnerBusy(run = spawnSync) {
+export function runnerBusy(run = spawnSync, strict = false) {
   const out = systemctl(['list-units', '--all', '--plain', '--no-legend', '--no-pager', '--state=active,activating,deactivating', 'lv-runner@*'], run);
+  if (strict && out.status !== 0) throw new Error('runner state unavailable');
   return out.status !== 0 || out.stdout.trim().length > 0;
 }
 
@@ -95,32 +112,134 @@ export function runPass({ apply = false, logFile, deps }) {
   return { ...plan, dryRun: false };
 }
 
-function main(argv = process.argv.slice(2)) {
-  const opts = { apply: false, logRoot: LOG_ROOT, stateDir: STATE_DIR };
+/** Accepted installation baseline; never reset it during a code update. */
+export function initializeFixer(stateDir, now = new Date().toISOString()) {
+  const file = path.join(stateDir, 'health.json');
+  if (fs.existsSync(file)) return readState(file);
+  const state = baseline(now);
+  writeState(file, state);
+  return state;
+}
+
+/** Retry notification separately from action history, without another job start. */
+export async function notifyFixer({ stateDir, now, records = [], history = [], runs = [], incidents = [], receipts = [],
+  webhook = process.env.SLACK_WEBHOOK_URL, deliver = deliverIncident, installedAt = now, activeTerminals = null }) {
+  const stateFile = path.join(stateDir, 'incidents.json');
+  const state = readState(stateFile);
+  const remote = [...receipts, ...runs.flatMap((r) => r.incidentReceipts ?? [])].filter((r) => {
+    try { incidentKey(r); return ['sent', 'unsent', 'unknown'].includes(r.status); } catch { return false; }
+  });
+  const pending = new Map(Object.values(state.incidents).filter((r) => r.status === 'unsent').map((r) => [incidentKey(r), r]));
+  for (const incident of incidents) pending.set(incidentKey(incident), incident);
+  for (const record of [...history, ...records]) {
+    if (!['escalated', 'budget-exhausted', 'low-supply'].includes(record.decision) || record.target !== 'production'
+      || Date.parse(record.at) < Date.parse(installedAt) || !record.slot) continue;
+    const run = runs.find((r) => r.job === record.job && r.target === record.target && r.slot === record.slot);
+    if (record.decision !== 'low-supply' && run && Date.parse(run.endedAt ?? run.startedAt) < Date.parse(installedAt)) continue;
+    const incident = { target: record.target, job: record.job, slot: record.slot,
+      stage: record.decision === 'low-supply' ? 'supply' : 'failure', code: record.decision === 'low-supply' ? 'low-supply' : 'technical-failure' };
+    const key = incidentKey(incident);
+    const receipt = remote.find((r) => incidentKey(r) === key && r.status === 'sent')
+      ?? remote.find((r) => incidentKey(r) === key);
+    if (receipt?.status === 'sent') {
+      state.incidents[key] = { ...incident, at: receipt.at ?? now, status: 'sent' };
+      pending.delete(key);
+    } else if (record.decision === 'low-supply' || receipt?.status === 'unsent' || state.incidents[key]?.status === 'unsent') {
+      // Explicit missing/rejected delivery is retryable. A generic alert-failed
+      // from the legacy runner can also be a timeout, so it is not this proof.
+      if (receipt?.status === 'unsent' && state.incidents[key]?.status === 'unknown') state.incidents[key].status = 'unsent';
+      pending.set(key, incident);
+    } else if (!state.incidents[key]) {
+      state.incidents[key] = { ...incident, at: now, status: 'unknown' };
+    }
+  }
+  // A later terminal success closes a pending failure; no recovered backlog send.
+  for (const [key, incident] of new Map([...Object.values(state.incidents).map((r) => [incidentKey(r), r]), ...pending])) {
+    if (incident.stage === 'terminal' && activeTerminals && !activeTerminals.includes(key)) {
+      pending.delete(key);
+      state.incidents[key] = { ...incident, at: state.incidents[key]?.at ?? now,
+        status: incident.status === 'sent' ? 'sent' : 'closed', closedAt: now };
+      continue;
+    }
+    if (incident.stage !== 'failure') continue;
+    const failed = runs.find((r) => r.job === incident.job && r.target === incident.target && r.slot === incident.slot);
+    if (failed && runs.some((r) => r.job === incident.job && r.target === incident.target && r.outcome === 'success'
+      && Date.parse(r.endedAt ?? r.startedAt) > Date.parse(failed.startedAt))) {
+      pending.delete(key);
+      state.incidents[key] = { ...incident, at: state.incidents[key]?.at ?? now,
+        status: incident.status === 'sent' ? 'sent' : 'closed', closedAt: now };
+    }
+  }
+  writeState(stateFile, state);
+  const results = [];
+  for (const incident of pending.values()) results.push(await deliver({ incident, stateFile, webhook, now, receipts: remote }));
+  const remaining = Object.values(readState(stateFile).incidents).filter((r) => ['unsent', 'sending', 'unknown'].includes(r.status) && !r.closedAt);
+  return { results, ok: remaining.length === 0 };
+}
+
+/** Full assessed sweep; delivery failure never resets action/retry budgets. */
+export async function runSweep({ apply = false, stateDir, deps, webhook, deliver, receipts = [] }) {
+  const now = deps.now();
+  const runs = deps.runs(), history = deps.history(), enabled = deps.enabledJobs(), held = deps.held(), busy = deps.busy();
+  let health = null;
+  if (apply) {
+    const file = path.join(stateDir, 'health.json');
+    if (!fs.existsSync(file)) throw new Error('fixer installation baseline missing');
+    const state = readState(file);
+    health = evaluateHealth({ now, state, runs, snapshot: { version: 1, observedAt: now, held,
+      jobs: TIMER_JOBS.map((job) => ({ job, period: job === 'news' ? 'daily' : 'weekly',
+        mode: job === 'october-blog-backfill' ? 'backfill' : enabled.includes(job) ? 'enabled' : 'disabled' })),
+      stages: [], fixer: { lastUsefulAt: now }, incidents: [] } });
+    if (!health.observerOk) throw new Error('runner assessment unavailable or malformed');
+    // This VM observer owns job terminals; digest stages are observed on the Mac.
+    health.incidents = health.incidents.filter((r) => r.stage === 'terminal');
+    health.state.monitors = Object.fromEntries(Object.entries(health.state.monitors).filter(([name]) => name.endsWith('/terminal')));
+  }
+  const result = runPass({ apply, logFile: path.join(stateDir, 'actions.jsonl'),
+    deps: { ...deps, now: () => now, runs: () => runs, history: () => history, enabledJobs: () => enabled, held: () => held, busy: () => busy } });
+  if (!apply) return result;
+  writeState(path.join(stateDir, 'health.json'), health.state);
+  writeState(path.join(stateDir, 'last-useful-sweep.json'), { version: 1, lastUsefulAt: now, status: 'success', mode: held ? 'hold' : busy ? 'busy' : 'active' });
+  const notifications = await notifyFixer({ stateDir, now, runs, history, records: result.records, incidents: health.incidents, receipts,
+    installedAt: health.state.installedAt, activeTerminals: health.incidents.map(incidentKey), webhook, deliver });
+  return { ...result, notifications, health: health.labels.filter((r) => r.stage === 'terminal') };
+}
+
+async function main(argv = process.argv.slice(2)) {
+  const opts = { apply: false, baseline: false, logRoot: LOG_ROOT, stateDir: STATE_DIR };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--apply') opts.apply = true;
+    else if (argv[i] === '--baseline') opts.baseline = true;
     else if (argv[i] === '--log-root') opts.logRoot = argv[++i];
     else if (argv[i] === '--state-dir') opts.stateDir = argv[++i];
     else throw new Error(`unsupported option ${argv[i]}`);
   }
+  if (opts.baseline) {
+    if (opts.apply) throw new Error('baseline and apply are separate actions');
+    initializeFixer(opts.stateDir);
+    console.log('fixer installation baseline retained');
+    return;
+  }
   const logFile = path.join(opts.stateDir, 'actions.jsonl');
   if (opts.apply) fs.mkdirSync(opts.stateDir, { recursive: true, mode: 0o750 });
-  const result = runPass({
-    apply: opts.apply, logFile,
+  const result = await runSweep({
+    apply: opts.apply, stateDir: opts.stateDir,
     deps: {
       now: () => new Date().toISOString(),
       runs: () => readRuns(opts.logRoot, new Date().toISOString()),
       history: () => readHistory(logFile),
-      enabledJobs: () => enabledJobs(TIMER_JOBS),
+      enabledJobs: () => enabledJobs(TIMER_JOBS, spawnSync, opts.apply),
       held: () => fs.existsSync(HOLD),
-      busy: () => runnerBusy(),
+      busy: () => runnerBusy(spawnSync, opts.apply),
       start: (unit) => systemctl(['start', '--no-block', unit]),
     },
   });
-  console.log(JSON.stringify({ dryRun: result.dryRun, skipped: result.skipped ?? null, records: result.records }, null, 1));
+  console.log(JSON.stringify({ dryRun: result.dryRun, skipped: result.skipped ?? null, records: result.records,
+    ...(result.notifications ? { notifications: result.notifications.results, health: result.health } : {}) }, null, 1));
+  if (result.notifications && !result.notifications.ok) process.exitCode = 1;
 }
 
 // realpath: a symlinked install path (e.g. macOS /var -> /private/var) must still run main.
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))) {
-  try { main(); } catch (error) { console.error(`ops fixer failed: ${error.message}`); process.exitCode = 1; }
+  try { await main(); } catch (error) { console.error(`ops fixer failed: ${error.message}`); process.exitCode = 1; }
 }

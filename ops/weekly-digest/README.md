@@ -12,8 +12,9 @@ spec-deck tailnet server at `127.0.0.1:8787` behind
 1. Fetch, tolerantly (any failure degrades to a note on the page):
    - runner JSONL from `lv-content-runner` (`/var/log/lv-runner/*.jsonl`, via
      exe.dev API → ssh; logs older than the window are skipped by mtime),
-   - the live `libertyvillage.co/sitemap.xml` (+ `<title>` for new URLs) for
-     "what was posted",
+   - the live `libertyvillage.co/sitemap.xml` for corroboration and titles;
+     publication counts use the existing cadence gate/smoke/current-live-revision
+     predicate and a matching read-only news predicate, in completed UTC ISO weeks,
    - timer queue + hold state from the VM,
    - Google Search Console: **treg** first (`google-search-console.*`,
      `TREG_TOKEN`); on failure a **read-only searchanalytics query run on the VM
@@ -23,14 +24,32 @@ spec-deck tailnet server at `127.0.0.1:8787` behind
 2. Build a dense single-page HTML audit + machine JSON (`ops/weekly-digest/lib/`).
 3. Publish to `~/.pi/agent/spec-decks/lv-digest/lv-digest-YYYY-MM-DD.html`
    → `https://ofia.tail97aece.ts.net/decks/lv-digest/…`.
-4. Post the link + 3-line summary to Slack `C0B6HEAHZT4` (`hermes --profile ofia send -t slack:C0B6HEAHZT4`).
+4. Post `ISO week N: blog x/2, news y`, canonical public URLs and the report
+   through the independently configured Mac webhook. Missing output evidence
+   reads `unknown`, never zero. Hermes Ofia is an optional async fallback.
 5. Push only an allowlisted, redacted projection to the VM:
    `/var/lib/lv-digest/lv-digest-latest.json`. It contains failure/refusal job,
    timestamp, code and short reason, queue state, public posted titles/URLs,
    and GSC `ok`/`unavailable`. No queries, analytics pages, raw runs, notes,
    VM diagnostics, private links or GSC error details go to the model.
 
-Slack uses the Ofia Hermes profile (`~/.hermes/profiles/ofia`), whose bot belongs to the private `#libvillage` channel.
+Provision `LV_MAC_SLACK_WEBHOOK_URL` in
+`~/.local/share/lv-weekly-digest/mac-notifier.env` (0600) independently from
+VM configuration. Verify its workspace/channel and John's access before install;
+a webhook's bound channel is not inferred from the Hermes target.
+`LV_MAC_HERMES_FALLBACK=1` in that same file enables the fallback
+`hermes --profile ofia send -t slack:C0B6HEAHZT4 --json` with stdin, an async
+180-second deadline and acknowledged message-ID retention. The primary webhook
+has a 15-second deadline. No credential goes in argv or receipts.
+
+The former synchronous 60-second Hermes path exceeded its deadline under Monday
+host load (cold start/plugin discovery plus send). Raising its deadline alone
+does not repair that dependency: the primary route now avoids the agent CLI.
+Stage durations and success/failure are recorded privately in
+`stage-receipts.jsonl`; `digest-delivery.json` deduplicates full digests by edition.
+Unsent routes can retry after provisioning; timeouts/crashes remain `unknown`
+and require receiver-history reconciliation before replay. A failed full digest
+also attempts one short failure incident, never another full digest.
 
 Install/update: `bash ops/weekly-digest/install-mac.sh` (from the repo copy on
 any branch — it installs a launchd-readable copy under
@@ -38,6 +57,23 @@ any branch — it installs a launchd-readable copy under
 from the pi tool vault into `digest.env`, 0600; launchd cannot read
 `~/Desktop`). Manual run: `node ops/weekly-digest/run-digest.mjs [--dry-run]
 [--no-slack] [--no-push]`. Log: `~/Library/Logs/lv-weekly-digest.log`.
+
+The installer also wires **`com.jonkthomas.lv-daily-health`**, daily 12:15 in
+the Mac's local timezone (Toronto on the deployment Mac). Both launchd commands
+use memguard. `run-health.mjs` reads VM logs through the existing fetch/SSH
+adapter with ten-day coverage, timer/hold state, fixer useful-sweep and digest
+stage receipts. Daily jobs/fixer cross strictly after 26 hours; weekly jobs and
+digest stages after eight days. Starts cannot reset age. Healthy news no-posts
+reset liveness without sending a daily alert. Missing/malformed/unreachable
+observations are incidents; disabled, retired backfill and hold are labeled.
+
+The accepted installation creates `health-state/health.json` once. Updates keep
+that baseline and last terminal timestamps; they do not page an old backlog.
+`health-state/incidents.json` shares `(target,job,slot-or-edition,stage)` identities
+with VM receipts. Known sent/unknown receipts suppress duplicate sends across
+hosts. Missing routes retain unsent incidents and exit nonzero. VM observer
+failure exits nonzero even when its incident is delivered. A sleeping Mac runs
+late on wake; simultaneous Mac+VM downtime has no third observer.
 
 ## 2. Fix-it agent (VM, `lv-digest-agent.timer`)
 
@@ -75,8 +111,19 @@ any operation; the model must regenerate them as issues with optional patches.
 The separate unit/user is necessary: removing a token from the child's env
 alone leaves it accessible through a same-uid parent's `/proc` or auth files.
 The two units conflict, and only the publisher's private credential directory
-ever contains the runtime PAT. With no installed PAT, publication is skipped;
-proposal generation still runs locally.
+ever contains the runtime PAT. A missing PAT fails publisher setup and activates
+the failure notifier; proposal generation remains separate.
+
+Both services have native `OnFailure=` routes to the dedicated
+`lv-digest-notifier` user, which reads only root-provisioned
+`/etc/lv-digest-notifier.env` (`SLACK_WEBHOOK_URL`, root:root 0600). The installer
+refuses activation without it. The model cannot read this route, runner secrets
+or publisher PAT. Agent/publisher inputs older than 36 hours, future dated or
+from another execution ISO week fail before model/publishing. Agent receipts are
+`/var/lib/lv-digest/receipts.jsonl`; publisher receipts use
+`/var/lib/lv-digest-publisher/receipts.jsonl`; the narrow notifier retains
+`/var/lib/lv-digest-notifier/{receipts.jsonl,incidents.json}`. All are root-read by
+the Mac observer. Installing code is not proof of actual Linux failure routing.
 
 Install/update on the VM, when explicitly authorized: run
 `bash ops/weekly-digest/install-vm-agent.sh` as root. It stops the old agent,

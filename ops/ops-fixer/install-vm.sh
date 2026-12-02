@@ -10,6 +10,25 @@ DEST=/opt/lv-ops-fixer
 code_only=false
 if [[ "${1:-}" == --code-only ]]; then code_only=true; DEST=${2:?destination required}; fi
 [[ $code_only == true || $EUID == 0 ]] || { echo 'run as root' >&2; exit 1; }
+if [[ $code_only == false ]]; then
+  NOTIFIER_ENV=/etc/lv-ops-fixer-notifier.env
+  [[ -f "$NOTIFIER_ENV" && ! -L "$NOTIFIER_ENV" ]] \
+    || { echo 'FATAL: provision /etc/lv-ops-fixer-notifier.env with SLACK_WEBHOOK_URL first' >&2; exit 1; }
+  [[ $(stat -c %u "$NOTIFIER_ENV") == 0 && $(stat -c %g "$NOTIFIER_ENV") == 0 && $(stat -c %a "$NOTIFIER_ENV") == 600 ]] \
+    || { echo 'FATAL: fixer notifier env must be root:root 0600' >&2; exit 1; }
+  node --input-type=module - "$NOTIFIER_ENV" <<'JS'
+import fs from 'node:fs';
+try {
+  const line = fs.readFileSync(process.argv[2], 'utf8').split('\n').find((line) => line.startsWith('SLACK_WEBHOOK_URL='));
+  const raw = line?.slice('SLACK_WEBHOOK_URL='.length).trim().replace(/^(['"])(.*)\1$/, '$2');
+  const url = new URL(raw);
+  if (url.protocol !== 'https:' || url.username || url.password) throw new Error();
+} catch {
+  console.error('FATAL: fixer notifier credential missing or invalid: SLACK_WEBHOOK_URL');
+  process.exit(1);
+}
+JS
+fi
 # Copy every module the fixer imports (static closure), not a hand-kept list.
 files=$(node "$SRC/ops-fixer/closure.mjs")
 [[ -n "$files" ]] || { echo 'empty module closure' >&2; exit 1; }
@@ -20,6 +39,7 @@ while IFS= read -r rel; do
 done <<< "$files"
 [[ $code_only == true ]] && { echo "installed code into $DEST"; exit 0; }
 install -d -m 0750 /var/lib/lv-ops-fixer
+node "$DEST/ops-fixer/fixer.mjs" --baseline
 install -m 0644 "$SRC/ops-fixer/systemd/lv-ops-fixer.service" "$SRC/ops-fixer/systemd/lv-ops-fixer.timer" /etc/systemd/system/
 systemctl daemon-reload
 # Prove the installed tree loads (dry run: plans only, writes and starts nothing).

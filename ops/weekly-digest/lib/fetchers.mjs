@@ -34,11 +34,12 @@ export async function vmExec(command, { timeoutMs = 90_000, asRoot = false } = {
 
 /** Fetch the file list + contents of runner JSONL logs for files touched in the window. */
 export async function fetchVmLogs(fromIso) {
+  if (!/^\d{4}-\d{2}-\d{2}T[0-9:.]+Z$/.test(fromIso ?? '') || !Number.isFinite(Date.parse(fromIso))) throw new Error('invalid log window');
   // File mtimes decide candidacy; contents decide the real window (parseRun filters).
   const script = `
 set -e
 from_s=$(date -u -d "${fromIso}" +%s 2>/dev/null || echo 0)
-cd ${RUN_LOG_DIR} 2>/dev/null || exit 0
+cd ${RUN_LOG_DIR} 2>/dev/null || exit 1
 for f in *.jsonl; do
   [ -e "$f" ] || continue
   m=$(stat -c %Y "$f")
@@ -55,6 +56,40 @@ done`;
     if (name && name.endsWith('.jsonl')) files[name] = body;
   }
   return files;
+}
+
+/** Strict root-only read of monitor receipts/config. No model/env secrets leave VM. */
+export async function fetchVmHealthSnapshot(execute = vmExec) {
+  const out = await execute(`python3 - <<'PY'
+import os,json,subprocess,datetime
+jobs=[]
+for job in ['topic-discovery','discover-businesses','news','weekly-growth-report','weekly-blog','weekly-roundup','october-blog-backfill','seo-improvements']:
+ r=subprocess.run(['systemctl','is-enabled','lv-runner-'+job+'.timer'],capture_output=True,text=True)
+ mode=r.stdout.strip() or ('not-found' if r.returncode==4 else '')
+ if mode not in ['enabled','enabled-runtime','disabled','masked','masked-runtime','static','indirect','not-found','linked','linked-runtime','alias','generated','transient']: raise RuntimeError('timer read failed')
+ jobs.append({'job':job,'mode':'backfill' if job=='october-blog-backfill' else 'enabled' if mode in ['enabled','enabled-runtime'] else 'disabled','period':'daily' if job=='news' else 'weekly'})
+def read(file):
+ with open(file) as f: return json.load(f)
+def rows(file):
+ if not os.path.exists(file): return []
+ with open(file) as f: return [json.loads(line) for line in f if line.strip()]
+fixer=read('/var/lib/lv-ops-fixer/last-useful-sweep.json')
+stages=rows('/var/lib/lv-digest/receipts.jsonl')+rows('/var/lib/lv-digest-publisher/receipts.jsonl')+rows('/var/lib/lv-digest-notifier/receipts.jsonl')
+incidents=[]
+for file in ['/var/lib/lv-ops-fixer/incidents.json','/var/lib/lv-digest-notifier/incidents.json','/var/lib/lv-runner/incidents.json']:
+ if os.path.exists(file): incidents+=list(read(file)['incidents'].values())
+print(json.dumps({'version':1,'observedAt':datetime.datetime.now(datetime.timezone.utc).isoformat(),'held':os.path.exists('/etc/lv-runner.hold'),'jobs':jobs,'fixer':fixer,'stages':stages,'incidents':incidents}))
+PY`, { asRoot: true, timeoutMs: 60_000 });
+  return JSON.parse(out.trim());
+}
+
+export async function fetchWeeklyOutputOnVm({ weekStart }, execute = vmExec) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(weekStart ?? '')) throw new Error('invalid output week');
+  const out = await execute(`set -e
+cd /srv/lv-runner/repo
+set -a; . /etc/lv-runner.env; . /etc/lv-runner-production.env; set +a
+node ops/weekly-digest/lib/output-status.mjs --week-start '${weekStart}' --target production`, { asRoot: true, timeoutMs: 90_000 });
+  return JSON.parse(out.trim());
 }
 
 /** Timer queue state + hold file. Uses systemd 255 JSON output. */

@@ -1,0 +1,23 @@
+[Unit]
+Description=Notify an LV digest %i failure (no model or publishing credentials)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=lv-digest-notifier
+Group=lv-digest-notifier
+EnvironmentFile=/etc/lv-digest-notifier.env
+UnsetEnvironment=GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN GH_CONFIG_DIR
+ExecStart=/usr/local/bin/node /opt/lv-digest-agent/agent/failure-notifier.mjs %i
+TimeoutStartSec=45s
+UMask=0077
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/lv-digest-notifier
+InaccessiblePaths=-/etc/lv-runner.env -/etc/lv-runner-staging.env -/etc/lv-runner-production.env -/etc/lv-digest-agent.env -/etc/lv-digest-publisher.token -/var/lib/lv-digest -/var/lib/lv-digest-publisher -/srv/lv-runner -/var/log/lv-runner -/var/log/lv-generator
+ProtectHome=yes
+ProtectProc=invisible
+RestrictSUIDSGID=yes
+KillMode=control-group
