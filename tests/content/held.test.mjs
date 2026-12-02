@@ -4,6 +4,7 @@ import './fixtures/agent-sdk-mock.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
@@ -18,9 +19,7 @@ import { runCli } from '../../scripts/content/cli.mjs';
 import { seededDb, localSite, baselineFile, FAST_SMOKE, publishDirect } from './fixtures/content-db.mjs';
 
 const ROOT = process.cwd();
-const scratch = path.join(ROOT, '.pi/scratch/held');
-execFileSync('git', ['check-ignore', scratch]);
-fs.mkdirSync(scratch, { recursive: true });
+const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'lv-held-'));
 const WEEK = cadence.weekStartUtc(new Date());
 const at = (day, week = WEEK) => new Date(Date.parse(`${week}T12:00:00.000Z`) + day * 86400000);
 

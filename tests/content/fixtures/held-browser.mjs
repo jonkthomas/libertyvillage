@@ -1,5 +1,5 @@
 // Real Next reader UAT. Disposable app/export/build under storage-groom; durable
-// screenshots and logs remain in the active checkout's ignored scratch.
+// screenshots and logs remain in the caller's per-run evidence directory.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
