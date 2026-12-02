@@ -208,7 +208,8 @@ test('weekly blog requires one new post relative to exported DB, not Git HEAD dr
 
 test('trusted CLI errors preserve safe classes and guidance without raw candidate text', (t) => {
   const args = ['scripts/content/cli.mjs', 'lookup'];
-  assert.deepEqual(classifyCliFailure('node', args, { status: 2, stdout: JSON.stringify({ error: 'ConflictError', conflicts: [{ key: 'private-slug' }] }) }), { reason: 'cli-conflict', action: 'reload-snapshot', exit: 2 });
+  assert.deepEqual(classifyCliFailure('node', args, { status: 2, stdout: JSON.stringify({ error: 'ConflictError', conflicts: [{ key: 'private-slug' }] }) }),
+    { reason: 'cli-conflict', action: 'reload-snapshot', operation: 'lookup', errorCode: 'ConflictError', errorEnvelope: { error: 'ConflictError' }, exit: 2 });
   assert.equal(classifyCliFailure('node', args, { status: 2, stdout: JSON.stringify({ error: 'ValidationError', message: 'private candidate content' }) }).reason, 'cli-validation');
   assert.equal(classifyCliFailure('node', args, { status: 1, stdout: JSON.stringify({ error: 'Error', message: 'HTTP 503 unavailable' }) }).reason, 'cli-server');
   assert.equal(classifyCliFailure('node', args, { status: 1, stdout: JSON.stringify({ error: 'Error', message: 'fetch failed' }) }).reason, 'cli-network');
@@ -220,7 +221,7 @@ test('trusted CLI errors preserve safe classes and guidance without raw candidat
     ['42501', 'cli-permission', 'check-database-role'],
   ]) {
     assert.deepEqual(classifyCliFailure('node', args, { status: 1, stdout: JSON.stringify({ error: code, message: 'postgres://secret@host/db select private' }) }),
-      { reason, action, exit: 1 });
+      { reason, action, operation: 'lookup', errorCode: code, errorEnvelope: { error: code, message: '[url] select private' }, exit: 1 });
   }
   assert.equal(classifyCliFailure('node', args, { status: 1, stdout: JSON.stringify({ error: 'Error', message: 'private'.repeat(3000) }) }).reason, 'cli-operation');
   assert.equal(classifyCliFailure('git', args, { status: 1, stdout: '{}' }), null);

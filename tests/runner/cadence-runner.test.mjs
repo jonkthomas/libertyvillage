@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { CADENCE, claimWeeklyInventoryDiscovery, dayPolicy, reservePack, runWeeklyBlog, parseGeneratorDiagnostic, parseDiscoveryOutcome, readGeneratorRelay, runScopedEvidenceSource, gateEvidenceSubmission, command } from '../../ops/exedev-runner/runner.mjs';
+import { CADENCE, claimWeeklyInventoryDiscovery, dayPolicy, reservePack, runWeeklyBlog, parseGeneratorDiagnostic, parseDiscoveryOutcome, readGeneratorRelay, runScopedEvidenceSource, gateEvidenceSubmission, command, classifyCliFailure, contentCli, runCadencePreflight } from '../../ops/exedev-runner/runner.mjs';
 import { BUSINESSES, FRI, SUN, TOPICS, WED, attemptsOf, createWorld, modules, submitCalls, topic } from './fake-cadence.mjs';
 
 const run = (world, request = {}) => runWeeklyBlog({ target: 'staging', slot: '202609301100-testslot', request, deps: world.deps });
@@ -20,6 +20,99 @@ test('manual request.topic generates the grounded post even when one weekly slot
   assert.deepEqual(attemptsOf(world).map((attempt) => attempt.outcome), ['consumed']);
   assert.ok(attemptsOf(world)[0].topic_key.startsWith('manual:'));
   assert.equal(events(world, 'intent-skipped').some((event) => event.reason === 'invalid topic'), false);
+});
+
+const connectTimeout = (operation = ['cadence', 'preflight']) => classifyCliFailure(process.execPath,
+  ['scripts/content/cli.mjs', ...operation], { status: 1, elapsedMs: 10001,
+    stdout: JSON.stringify({ error: 'Error', message: 'Connection terminated due to connection timeout' }) });
+
+test('read-only preflight logs the original connect timeout and retries once after 45 seconds', async () => {
+  const logs = [], waits = [];
+  let calls = 0;
+  await runCadencePreflight('test', { cliCall: (args) => {
+    assert.deepEqual(args, ['cadence', 'preflight', '--target', 'test']);
+    if (++calls === 1) throw Object.assign(new Error('fixture'), { cliFailure: connectTimeout() });
+    return { code: 0, elapsedMs: 51, stdout: '{"ready":true}' };
+  }, log: (event, detail) => logs.push({ event, ...detail }), wait: async (ms) => waits.push(ms) });
+  assert.equal(calls, 2);
+  assert.deepEqual(waits, [45000]);
+  const attempts = logs.filter((row) => row.event === 'cadence-preflight-attempt');
+  assert.deepEqual(attempts.map(({ attempt, exit }) => [attempt, exit]), [[1, 1], [2, 0]]);
+  assert.equal(attempts[0].operation, 'cadence-preflight');
+  assert.equal(attempts[0].errorCode, 'PG_CONNECT_TIMEOUT');
+  assert.equal(attempts[0].elapsedMs, 10001);
+  assert.equal(attempts[0].errorEnvelope.message, 'Connection terminated due to connection timeout');
+  assert.ok(logs.some((row) => row.event === 'cadence-preflight-retry' && row.attempt === 2 && row.waitMs === 45000));
+});
+
+test('preflight never retries non-connect failures or makes a third attempt', async () => {
+  for (const error of ['CadenceSchemaError', '57014', 'ETIMEDOUT']) {
+    let calls = 0, waits = 0;
+    const failure = classifyCliFailure(process.execPath, ['scripts/content/cli.mjs', 'cadence', 'preflight'],
+      { status: 1, stdout: JSON.stringify({ error, message: 'not a database connect timeout' }) });
+    await assert.rejects(runCadencePreflight('test', { cliCall: () => {
+      calls++; throw Object.assign(new Error('fixture'), { cliFailure: failure });
+    }, wait: async () => { waits++; } }));
+    assert.equal(calls, 1, error); assert.equal(waits, 0, error);
+  }
+  let calls = 0, waits = 0;
+  const logs = [];
+  await assert.rejects(runCadencePreflight('test', { cliCall: () => {
+    calls++; throw Object.assign(new Error('fixture'), { cliFailure: connectTimeout() });
+  }, wait: async () => { waits++; }, log: (event, detail) => logs.push({ event, ...detail }) }));
+  assert.equal(calls, 2); assert.equal(waits, 1);
+  assert.equal(logs.filter((row) => row.event === 'cadence-preflight-attempt').length, 2);
+  // An incorrectly routed write failure cannot gain preflight retry authority.
+  calls = 0;
+  await assert.rejects(runCadencePreflight('test', { cliCall: () => {
+    calls++; throw Object.assign(new Error('fixture'), { cliFailure: connectTimeout(['submit']) });
+  }, wait: async () => assert.fail('write timeout must never retry') }));
+  assert.equal(calls, 1);
+});
+
+test('every CLI failure persists only its bounded redacted envelope and real operation, including allowed exits; writes never retry', (t) => {
+  const base = path.resolve('.pi/scratch/order0/test-fixtures');
+  fs.mkdirSync(base, { recursive: true });
+  const root = fs.mkdtempSync(path.join(base, 'cli-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'scripts/content'), { recursive: true });
+  const marker = 'fixture-bypass-value';
+  const envelope = { error: 'Error', message: `Connection terminated due to connection timeout; password=fictional-secret "token":"fictional-json-secret with spaces" password='another fake value' https://example.test/private ${marker}`,
+    conflicts: [{ payload: 'CANDIDATE-BYTES-MUST-NOT-BE-LOGGED' }], content: 'CANDIDATE-BYTES-MUST-NOT-BE-LOGGED' };
+  const file = path.join(root, 'scripts/content/cli.mjs');
+  fs.writeFileSync(file, `import fs from 'node:fs';fs.appendFileSync('calls.txt','call\\n');console.log(${JSON.stringify(JSON.stringify(envelope))});process.exitCode=1;`);
+  const log = path.join(root, 'private.jsonl');
+  for (const args of [['submit'], ['gate'], ['cadence', 'reserve']]) {
+    assert.throws(() => contentCli(args, { root, log, env: { PATH: process.env.PATH, CONTENT_SITE_BYPASS: marker } }));
+  }
+  contentCli(['gate'], { root, log, allowed: [1], env: { PATH: process.env.PATH, CONTENT_SITE_BYPASS: marker } });
+  assert.equal(fs.readFileSync(path.join(root, 'calls.txt'), 'utf8').trim().split('\n').length, 4, 'no write/gate retry');
+  const text = fs.readFileSync(log, 'utf8');
+  const rows = text.trim().split('\n').map(JSON.parse);
+  assert.deepEqual(rows.map((row) => row.operation), ['submit', 'gate', 'cadence-reserve', 'gate']);
+  assert.ok(rows.every((row) => row.event === 'cli-failure' && row.exit === 1 && Number.isInteger(row.elapsedMs)));
+  assert.ok(rows.every((row) => row.errorEnvelope.error === 'Error'));
+  assert.doesNotMatch(text, /fictional-secret|fictional-json-secret|with spaces|another fake value|fixture-bypass-value|CANDIDATE-BYTES|https:\/\//);
+  assert.doesNotMatch(text, /inspect-run-slot/);
+  const clipped = classifyCliFailure(process.execPath, ['scripts/content/cli.mjs', 'gate'], {
+    status: 1, stdout: JSON.stringify({ error: 'Error', message: '字'.repeat(1000), conflicts: [{ payload: 'PRIVATE' }] }) });
+  assert.ok(Buffer.byteLength(JSON.stringify(clipped.errorEnvelope)) < 2048);
+  for (const stdout of ['UNSTRUCTURED-CANDIDATE', JSON.stringify({ error: 'Error', message: 'PRIVATE'.repeat(2000) })]) {
+    const failure = classifyCliFailure(process.execPath, ['scripts/content/cli.mjs', 'gate'], { status: 1, stdout });
+    assert.equal(failure.errorEnvelope.error, 'unavailable');
+    assert.doesNotMatch(JSON.stringify(failure), /UNSTRUCTURED-CANDIDATE|PRIVATE/);
+  }
+});
+
+test('refill failure keeps operation, envelope, exit and timing even when the blog run continues', (t) => {
+  const world = withWorld(t, { queue: [TOPICS.happy, TOPICS.coffee] });
+  const failure = classifyCliFailure(process.execPath, ['scripts/content/cli.mjs', 'gate'], {
+    status: 1, elapsedMs: 1846, stdout: JSON.stringify({ error: 'Error', message: 'fixture gate failure' }) });
+  world.deps.replenish = () => { throw Object.assign(new Error('fixture'), { cliFailure: failure }); };
+  run(world);
+  const [row] = events(world, 'cadence-inventory-replenish-failed');
+  assert.equal(row.operation, 'gate'); assert.equal(row.exit, 1); assert.equal(row.elapsedMs, 1846);
+  assert.deepEqual(row.errorEnvelope, { error: 'Error', message: 'fixture gate failure' });
 });
 
 test('embedded downtown variants supply one runner intent without changing durable queue keys', (t) => {

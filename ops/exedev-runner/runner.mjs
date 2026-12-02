@@ -5,6 +5,8 @@ import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { constants as osConstants } from 'node:os';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { setTimeout as wait } from 'node:timers/promises';
 
 // The installed runner is a standalone file; keep its path allowlist local.
 function refreshFileFor(dataset = 'posts') {
@@ -164,10 +166,20 @@ export function diagnosticMessage(value, env = process.env) {
   }
   return text.replace(/(?:https?|postgres(?:ql)?):\/\/[^\s"'<>]+/gi, '[url]')
     .replace(/\b(?:sk-[\w-]{12,}|gh[pousr]_[\w]{12,}|github_pat_[\w]+|xox[baprs]-[\w-]+)/g, '[redacted]')
-    .replace(/(?:Bearer\s+|(?:api[_-]?key|token|password|secret)\s*[:=]\s*)[^\s,;]+/gi, '[redacted]')
+    .replace(/Bearer\s+[^\s,;"'}]+/gi, '[redacted]')
+    .replace(/["']?(?:api[_-]?key|token|password|secret|authorization)["']?\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')/gi, '[redacted]')
+    .replace(/["']?(?:api[_-]?key|token|password|secret|authorization)["']?\s*[:=]\s*["']?[^\s,;"'}]+/gi, '[redacted]')
     .replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, 2048) || undefined;
 }
-export function classifyCliFailure(binary, args, result) {
+function cliOperation(args) {
+  const command = args[1];
+  const subs = command === 'cadence' ? ['preflight', 'reserve-budget', 'reserve', 'renew', 'release', 'attempt', 'attach', 'outcome', 'count', 'consumed', 'unresolved', 'evidence-claim', 'evidence-get', 'evidence-list', 'evidence-unresolved', 'evidence-state', 'evidence-retry', 'current-live', 'evidence-live', 'deadline', 'deliver-alerts', 'status']
+    : command === 'refresh' ? ['evaluate', 'plan', 'reserve', 'submit', 'close', 'rollback', 'list'] : [];
+  if (subs.includes(args[2])) return `${command}-${args[2]}`;
+  return ['cadence', 'refresh', 'migrate', 'seed', 'submit', 'gate', 'deploy', 'unpublish', 'rollback', 'gc-assets', 'reset', 'export', 'lookup', 'show', 'list', 'pending', 'stats', 'restore-snapshot', 'parity'].includes(command) ? command : 'unknown-cli';
+}
+
+export function classifyCliFailure(binary, args, result, env = process.env) {
   if (path.basename(binary) !== 'node' || args[0] !== 'scripts/content/cli.mjs') return null;
   const classes = new Map([
     ['ValidationError', ['cli-validation', 'fix-source']], ['ConflictError', ['cli-conflict', 'reload-snapshot']],
@@ -186,35 +198,77 @@ export function classifyCliFailure(binary, args, result) {
   if (typeof stdout === 'string' && Buffer.byteLength(stdout) <= 8192) {
     try { payload = JSON.parse(stdout.trim()); } catch { /* no safe envelope */ }
   }
-  let classification = typeof payload?.error === 'string' ? classes.get(payload.error) : null;
+  const operation = cliOperation(args);
+  // pg-pool replaces a timed-out handshake with Error (no SQLSTATE/code).
+  // A generic ETIMEDOUT or a statement timeout is insufficient evidence.
+  const connectTimeout = payload?.error === 'Error' && payload.message === 'Connection terminated due to connection timeout'
+    || payload?.error === 'ETIMEDOUT' && typeof payload.message === 'string' && /^connect ETIMEDOUT(?:\s|$)/.test(payload.message);
+  let classification = connectTimeout ? ['cli-db-connect-timeout', `inspect-${operation}`]
+    : typeof payload?.error === 'string' ? classes.get(payload.error) : null;
   if (!classification && payload?.error === 'Error' && typeof payload.message === 'string' && payload.message.length <= 2048) {
     if (/\b(?:HTTP|status)\s*5\d\d\b/i.test(payload.message)) classification = ['cli-server', 'retry-original-slot'];
     else if (/^(?:fetch failed|network error|connect ECONNRESET|socket hang up)$/i.test(payload.message)) classification = ['cli-network', 'retry-original-slot'];
   }
   if (!classification && result.error?.code === 'ETIMEDOUT') classification = ['cli-timeout', 'retry-original-slot'];
-  classification ??= ['cli-operation', 'inspect-run-slot'];
-  const message = payload?.error === 'ValidationError' ? diagnosticMessage(payload.message) : undefined;
-  // Nov 29 class: keep a bounded, redacted excerpt so generic cli-operation
-  // outcomes stay diagnosable. Only the harness-authored GateModelUnavailable
-  // envelope contributes its message; every other failure keeps just the
-  // child's stderr tail (stdout can carry candidate content, never excerpted).
+  classification ??= ['cli-operation', `inspect-${operation}`];
+  // Project the error envelope, never raw stdout or nested conflicts/content.
+  // 64 ASCII code chars + 500 redacted message chars keep it below 2 KiB,
+  // including UTF-8 and JSON escaping. Oversized/unstructured stdout is omitted.
+  const code = typeof payload?.error === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(payload.error)
+    ? diagnosticMessage(payload.error, env)?.slice(0, 64) : null;
+  const envelopeMessage = code && code !== 'ConflictError' ? diagnosticMessage(payload.message, env)?.slice(0, 500) : undefined;
+  const errorEnvelope = code ? { error: code, ...(envelopeMessage ? { message: envelopeMessage } : {}) }
+    : { error: 'unavailable', reason: typeof stdout === 'string' && Buffer.byteLength(stdout) > 8192 ? 'oversized' : 'not-error-envelope' };
+  const errorCode = connectTimeout && code === 'Error' ? 'PG_CONNECT_TIMEOUT' : code ?? result.error?.code ?? 'unknown';
+  const message = payload?.error === 'ValidationError' ? diagnosticMessage(payload.message, env) : undefined;
+  // Stderr remains separate; neither envelope nor excerpt is sent to Slack.
   const excerpt = message ? undefined : diagnosticMessage([
     payload?.error === 'GateModelUnavailable' && typeof payload?.message === 'string' ? payload.message.slice(0, 600) : '',
     String(result.stderr ?? '').split('\n').filter(Boolean).slice(-20).join('\n'),
-  ].filter(Boolean).join(' | '))?.slice(0, 500);
-  return { reason: classification[0], action: classification[1], exit: Number.isInteger(result.status) ? result.status : null,
+  ].filter(Boolean).join(' | '), env)?.slice(0, 500);
+  return { reason: classification[0], action: classification[1], operation, errorCode, errorEnvelope,
+    exit: Number.isInteger(result.status) ? result.status : null,
+    ...(Number.isFinite(result.elapsedMs) ? { elapsedMs: result.elapsedMs } : {}),
     ...(message ? { message } : {}), ...(excerpt ? { excerpt } : {}) };
 }
 
-export function command(binary, args, { cwd, env, allowExit = [] } = {}) {
+export function command(binary, args, { cwd, env, allowExit = [], onFailure } = {}) {
+  const start = performance.now();
   const result = spawnSync(binary, args, { cwd, env, encoding: 'utf8', maxBuffer: 2 * 1024 * 1024, timeout: 45 * 60_000 });
+  const elapsedMs = Math.round(performance.now() - start);
+  const failed = result.error || result.status !== 0;
+  const cliFailure = failed ? classifyCliFailure(binary, args, { ...result, elapsedMs }, { ...process.env, ...env }) : null;
+  if (cliFailure) onFailure?.(cliFailure); // Includes allowed nonzero exits and caught refill errors.
   if (result.error || (result.status !== 0 && !allowExit.includes(result.status))) {
     const failure = new Error(`${path.basename(binary)} ${args[0] ?? ''} exit ${result.status ?? 'signal'}`);
-    failure.cliFailure = classifyCliFailure(binary, args, result);
+    failure.cliFailure = cliFailure;
     failure.code = result.error?.code;
     throw failure;
   }
-  return { code: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
+  return { code: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '', elapsedMs, ...(cliFailure ? { cliFailure } : {}) };
+}
+
+// This sole retry entry point constructs ONLY the read-only schema inspection.
+// openDb/current_database + preflightCadenceSchema execute SELECTs; no slot,
+// content, gate, deployment or notification mutation can run in this step.
+export async function runCadencePreflight(target, { cliCall = cli, log = () => {}, wait: delay = wait } = {}) {
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const start = performance.now();
+    try {
+      const result = cliCall(['cadence', 'preflight', '--target', target]);
+      log('cadence-preflight-attempt', { operation: 'cadence-preflight', attempt, exit: result.code, errorCode: null,
+        elapsedMs: result.elapsedMs ?? Math.round(performance.now() - start) });
+      return result;
+    } catch (error) {
+      const detail = error?.cliFailure;
+      log('cadence-preflight-attempt', { operation: 'cadence-preflight', attempt,
+        elapsedMs: Math.round(performance.now() - start), ...detail });
+      if (attempt !== 1 || detail?.reason !== 'cli-db-connect-timeout' || detail.operation !== 'cadence-preflight') throw error;
+      log('cadence-preflight-retry', { operation: 'cadence-preflight', attempt: 2, waitMs: 45000,
+        elapsedMs: detail.elapsedMs, errorCode: detail.errorCode, exit: detail.exit });
+      await delay(45000);
+    }
+  }
 }
 
 // Only the bounded source-unavailable lines a discovery script prints, never raw stderr.
@@ -366,10 +420,13 @@ const logRoot = process.env.LV_RUNNER_LOG_ROOT || '/var/log/lv-runner';
 const node = process.execPath;
 const gitEnv = childEnv(process.env, ['PATH', 'HOME', 'LANG', 'TZ']);
 const logLine = (file, event, details = {}) => fs.appendFileSync(file, `${JSON.stringify({ at: new Date().toISOString(), event, ...details })}\n`, { mode: 0o600 });
+const cliFailureLog = new AsyncLocalStorage();
 
-function cli(args, root = repo, allowed = []) {
-  return command(node, ['scripts/content/cli.mjs', ...args], { cwd: root, env: refreshCommandEnv(process.env, args), allowExit: allowed });
+export function contentCli(args, { root = repo, allowed = [], log = cliFailureLog.getStore(), env = process.env } = {}) {
+  return command(node, ['scripts/content/cli.mjs', ...args], { cwd: root, env: refreshCommandEnv(env, args), allowExit: allowed,
+    onFailure: (detail) => { if (log) logLine(log, 'cli-failure', detail); } });
 }
+const cli = (args, root = repo, allowed = []) => contentCli(args, { root, allowed });
 
 function checkout(target, log) {
   if (!fs.existsSync(path.join(repo, '.git'))) {
@@ -752,7 +809,7 @@ function gateState(deps, target, id, actor) {
   // `show` of the terminal state hide the original transport failure.
   const result = deps.cli(['gate', '--submission', String(id), '--target', target, '--actor', actor], [1, 2, 3]);
   const diagnostic = gateDiagnostic(result);
-  deps.log('gate', { id, exit: result.code, ...diagnostic });
+  deps.log('gate', { id, exit: result.code, ...result.cliFailure, ...diagnostic });
   // D4: surface a fallback-approved publish; the notification never blocks it.
   if (diagnostic.judgedByFallback) deps.onFallbackJudge?.(diagnostic.model);
   if (result.code === 1) {
@@ -763,7 +820,7 @@ function gateState(deps, target, id, actor) {
     if (Number(receipt?.submissionId) !== Number(id) || receipt?.state !== 'error'
       || receipt?.decision !== 'error' || receipt?.notified !== true || receipt?.error) {
       const failure = new Error('content gate failed');
-      failure.cliFailure = classifyCliFailure(node, ['scripts/content/cli.mjs', 'gate'], { stdout: result.stdout, stderr: result.stderr, status: 1 });
+      failure.cliFailure = result.cliFailure ?? classifyCliFailure(node, ['scripts/content/cli.mjs', 'gate'], { stdout: result.stdout, stderr: result.stderr, status: 1, elapsedMs: result.elapsedMs });
       throw failure;
     }
   }
@@ -1406,7 +1463,7 @@ export function runWeeklyBlog({ target, slot, request = {}, deps }) {
     deps.log('cadence-inventory', { week, ...before });
     if (before.complete && before.low && typeof deps.replenish === 'function') {
       try { deps.replenish(week, { snapshot: deps.exportSnapshot(), consumed: [...new Set([...consumed, ...run.weekFingerprints])] }); }
-      catch (error) { deps.log('cadence-inventory-replenish-failed', { week, reason: failureReason(error) }); }
+      catch (error) { deps.log('cadence-inventory-replenish-failed', { week, reason: failureReason(error), ...error?.cliFailure }); }
       // Discovery may have written a queue file without passing its trusted
       // gate. Export restores the DB snapshot before any blog generator spend.
       const after = observeTopicSupply({ target, week, deps, measure: () => eligibleInventory(run, deps.exportSnapshot()) });
@@ -2080,7 +2137,7 @@ async function runRefresh(target, slot, request, log, notifications) {
 
 async function runJob(job, target, slot, request, log, notifications = {}) {
   if (job === 'weekly-blog' || job === 'weekly-roundup' || job === 'october-blog-backfill') {
-    cli(['cadence', 'preflight', '--target', target]);
+    await runCadencePreflight(target, { log: (event, detail) => logLine(log, event, detail) });
     logLine(log, 'cadence-schema-ready');
   }
   if (job === 'weekly-growth-report') {
@@ -2223,7 +2280,7 @@ export async function main(argv = process.argv.slice(2)) {
     const requestPath = path.join(stateRoot, 'requests', `${slot}.json`);
     const request = fs.existsSync(requestPath) ? readJson(requestPath) : {};
     const sha = checkout(target, log);
-    const result = await runJob(job, target, slot, request, log, notifications);
+    const result = await cliFailureLog.run(log, () => runJob(job, target, slot, request, log, notifications));
     if (job === 'weekly-roundup' && ['roundup-publication-disabled', 'roundup-hold'].includes(result?.reason)) {
       const alerted = await alertFailure({ webhook: process.env.SLACK_WEBHOOK_URL, job, target, slot, holdCensus: result.census, holdWeek: result.week });
       logLine(log, alerted ? 'roundup-hold-alerted' : 'roundup-hold-alert-skipped', { census: result.census });
@@ -2232,7 +2289,7 @@ export async function main(argv = process.argv.slice(2)) {
   } catch (error) {
     const reason = failureReason(error);
     const stuckSubmissionId = Number.isSafeInteger(error?.stuckSubmissionId) && error.stuckSubmissionId > 0 ? error.stuckSubmissionId : null;
-    logLine(log, 'failure', { error: reason, ...(stuckSubmissionId ? { submissionId: stuckSubmissionId } : {}), ...(error?.cliFailure ? { action: error.cliFailure.action, exit: error.cliFailure.exit, ...(error.cliFailure.message ? { message: error.cliFailure.message } : {}), ...(error.cliFailure.excerpt ? { excerpt: error.cliFailure.excerpt } : {}) } : {}) });
+    logLine(log, 'failure', { error: reason, ...(stuckSubmissionId ? { submissionId: stuckSubmissionId } : {}), ...error?.cliFailure });
     const alerted = await alertFailure({ webhook: process.env.SLACK_WEBHOOK_URL, job, target, slot, reason, codeSuggestion: reason === 'SEO code suggestion; human PR required', stuckSubmissionId });
     if (!alerted) logLine(log, 'alert-failed');
     throw new Error(`runner failed: ${job}/${target}/${slot}`);

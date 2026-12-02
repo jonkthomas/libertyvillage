@@ -12,7 +12,7 @@ import path from 'node:path';
 import { once } from 'node:events';
 import { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
-import { CADENCE, classifyCliFailure, command, parseJson, runWeeklyBlog, runWeeklyRoundup, runOctoberBackfill } from '../../ops/exedev-runner/runner.mjs';
+import { CADENCE, classifyCliFailure, command, parseJson, runWeeklyBlog, runWeeklyRoundup, runOctoberBackfill, contentCli, runCadencePreflight } from '../../ops/exedev-runner/runner.mjs';
 import { spawnSync } from 'node:child_process';
 import { hasTestDb, publishDirect, seededDb } from '../content/fixtures/content-db.mjs';
 import { topicKey } from '../../scripts/automation/topic-queue.mjs';
@@ -20,6 +20,7 @@ import { buildSourcePack, canonicalJson } from '../../scripts/automation/blog-so
 import { weekStartUtc } from '../../scripts/content/cadence.mjs';
 import { buildFixture, igUnit, unit } from '../content/fixtures/roundup-v2.mjs';
 import { modules } from './fake-cadence.mjs';
+import { testDb } from '../content/helpers/db.mjs';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const skip = !hasTestDb && 'CONTENT_TEST_DATABASE_URL not set';
@@ -29,6 +30,55 @@ const PASS = { reviews: [{ overall: 8.5, findings: [] }] };
 const SCORE7 = { reviews: [{ overall: 7, findings: [{ severity: 'high', path: 'data/businesses.json#unrelated-record', note: 'post relies on a claim no cited record supports' }] }] };
 const readJson = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
 const jpeg = (label) => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from(`hero:${label}`)]);
+
+test('E2E preflight: stalled PG handshake is logged, one real 45s wait recovers; schema and write failures never retry',
+  { skip, timeout: 90_000 }, async (t) => {
+    const handle = await testDb();
+    t.after(() => handle.close());
+    const worker = new Worker(new URL('./preflight-proxy-worker.mjs', import.meta.url), { workerData: { url: handle.url } });
+    t.after(async () => { const exited = once(worker, 'exit'); worker.postMessage({ type: 'close' }); await exited; });
+    const [ready] = await once(worker, 'message');
+    const proxy = new URL(handle.url); proxy.port = String(ready.port);
+    const base = path.join(ROOT, '.pi/scratch/order0/test-fixtures');
+    fs.mkdirSync(base, { recursive: true });
+    const root = fs.mkdtempSync(path.join(base, 'preflight-db-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const journal = path.join(root, 'run.jsonl');
+    const env = { PATH: process.env.PATH, LANG: 'C', CONTENT_DATABASE_URL: proxy.href, CONTENT_DB_NAME: handle.name,
+      CONTENT_SITE_URL: 'http://127.0.0.1:1', CONTENT_TARGET: 'test' };
+    const cliCall = (args) => contentCli(args, { root: ROOT, env, log: journal });
+    const log = (event, detail) => fs.appendFileSync(journal, JSON.stringify({ event, ...detail }) + '\n', { mode: 0o600 });
+    const start = performance.now();
+    await runCadencePreflight('test', { cliCall, log }); // Production wait, not an injected clock.
+    assert.ok(performance.now() - start >= 55_000, 'actual 10s handshake timeout + 45s wait');
+    const entries = () => fs.readFileSync(journal, 'utf8').trim().split('\n').map(JSON.parse);
+    const attempts = entries().filter((row) => row.event === 'cadence-preflight-attempt');
+    assert.deepEqual(attempts.map((row) => [row.attempt, row.exit]), [[1, 1], [2, 0]]);
+    assert.equal(attempts[0].errorCode, 'PG_CONNECT_TIMEOUT');
+    assert.ok(attempts[0].elapsedMs >= 9900);
+    assert.equal(attempts[0].errorEnvelope.message, 'Connection terminated due to connection timeout');
+    assert.ok(entries().some((row) => row.event === 'cli-failure' && row.operation === 'cadence-preflight'));
+    assert.equal(entries().filter((row) => row.event === 'cadence-preflight-retry').length, 1);
+    worker.postMessage({ type: 'state' });
+    assert.equal((await once(worker, 'message'))[0].connections, 2);
+
+    await handle.db.query("delete from content.schema_migrations where version='0005'");
+    try {
+      await assert.rejects(runCadencePreflight('test', { cliCall, log, wait: async () => assert.fail('schema error must not retry') }),
+        (error) => error.cliFailure.reason === 'cli-schema');
+    } finally { await handle.db.query("insert into content.schema_migrations(version) values('0005')"); }
+
+    worker.postMessage({ type: 'stall-next' }); await once(worker, 'message');
+    assert.throws(() => cliCall(['submit', '--kind', 'topic-discovery', '--actor', 'test:order0', '--dir', '.']),
+      (error) => error.cliFailure.reason === 'cli-db-connect-timeout' && error.cliFailure.operation === 'submit');
+    worker.postMessage({ type: 'state' });
+    assert.equal((await once(worker, 'message'))[0].connections, 4, '2 preflights + 1 schema refusal + 1 submit, no write retry');
+    assert.equal(entries().filter((row) => row.event === 'cadence-preflight-retry').length, 1);
+    for (const table of ['submissions', 'cadence_slots', 'cadence_attempts']) {
+      assert.equal((await handle.db.query(`select count(*)::int as n from content.${table}`)).rows[0].n, 0, 'preflight has no writes');
+    }
+    console.log('LIVE LOCAL: connect timeout retained; retry attempt 2 after 45000ms passed; schema/write failures not retried; no content/slot writes');
+  });
 // The seed includes /best/brunch-spots, so use the distinct Dinner Spots intent
 // when exercising publication; the runner correctly deduplicates Brunch Spots.
 const queueEntry = (title) => ({ key: topicKey('blog', title, 'blog/auto-'), kind: 'blog', title, source: 'gsc', rationale: 'runner e2e', addedAt: '2026-09-01T00:00:00.000Z', attempts: 0, branchPrefix: 'blog/auto-' });
