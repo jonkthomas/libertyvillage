@@ -6,6 +6,7 @@ unit_plan() {
   "$@" systemctl daemon-reload
   "$@" systemctl disable --now lv-runner-seo-improvements.timer
   "$@" systemctl disable --now lv-runner-weekly-blog-prepare.timer
+  "$@" systemctl disable --now lv-runner-weekly-roundup.timer
 }
 print_command() { printf '%q ' "$@"; printf '\n'; }
 if [[ "${1:-}" == --plan && $# == 1 ]]; then unit_plan print_command; exit 0; fi
@@ -43,4 +44,6 @@ visudo -cf /etc/sudoers.d/lv-runner-generator
 # staging proof is accepted (#182, docs/runbooks/refresh-loop.md); go-live enables it by hand.
 unit_plan command
 echo 'Held preparation timer disabled. Activate only after migration 0010, reviewed runner/CLI, target-bound LV_HELD_PREPARE_ENABLED=1 and separate rollout approval.'
-echo 'Installed runner. Refresh (SEO) timer disabled pending staging acceptance (#182); other timer states unchanged.'
+# Install code only; roundup needs the coordinated mode/launcher/runner/source
+# boundary and approved provider budget before any separately authorized enable.
+echo 'Installed runner. Refresh (SEO) and weekly roundup timers disabled pending activation acceptance; other timer states unchanged.'

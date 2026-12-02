@@ -11,6 +11,8 @@ import { planRoundupV2, isoWeekOf, roundupSlug } from './roundup.mjs';
 import { roundupPackDigest } from './roundup-evidence.mjs';
 import { writeRoundup, assembleRoundupPost } from './roundup-write.mjs';
 import { appendPostToPostsJson } from './publish.mjs';
+import { summarizeRoundupCensus } from './roundup-census.mjs';
+import { assertRoundupSourceEnv } from '../content/roundup-mode.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const json = (file, value) => fs.writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
@@ -26,9 +28,9 @@ export function parseRoundupV2Args(argv) {
     else if (arg === '--collect') args.collect = true;
     else if (arg === '--help' || arg === '-h') args.help = true;
     else {
-      const match = /^--(run|out|root|now|image)=(.*)$/.exec(arg);
+      const match = /^--(run|out|root|now|image|target)=(.*)$/.exec(arg);
       if (match) args[match[1]] = match[2];
-      else if (/^--(run|out|root|now|image)$/.test(arg) && argv[i + 1]) args[arg.slice(2)] = argv[++i];
+      else if (/^--(run|out|root|now|image|target)$/.test(arg) && argv[i + 1]) args[arg.slice(2)] = argv[++i];
       else throw new Error(`unknown_argument:${arg}`);
     }
   }
@@ -38,6 +40,7 @@ export function parseRoundupV2Args(argv) {
 }
 
 export async function collectRoundupV2(args, { collector = collectRoundup } = {}) {
+  assertRoundupSourceEnv(process.env, args.target);
   const now = args.now ? new Date(args.now).toISOString() : new Date().toISOString();
   const out = path.resolve(args.out);
   fs.mkdirSync(out, { recursive: true, mode: 0o700 });
@@ -49,6 +52,7 @@ export async function collectRoundupV2(args, { collector = collectRoundup } = {}
 }
 
 export async function runRoundupV2(args, deps = {}) {
+  assertRoundupSourceEnv(process.env, args.target);
   const now = args.now ? new Date(args.now).toISOString() : new Date().toISOString();
   const week = isoWeekOf(now);
   const slug = roundupSlug(week.isoWeek);
@@ -61,24 +65,37 @@ export async function runRoundupV2(args, deps = {}) {
   const posts = JSON.parse(originalPosts);
   if (!Array.isArray(posts)) throw new Error('posts_json_not_array');
   fs.mkdirSync(out, { recursive: true, mode: 0o700 });
+  // The exported canonical edition already exists. Never reason, write or append
+  // another copy; the runner still proves hosted publication through its ledger.
+  if (posts.some((post) => post.slug === slug)) {
+    const result = { pipeline: 'structured-v2', isoWeek: week.isoWeek, slug, now,
+      decision: 'already-published', published: false, technicalFailure: false,
+      reasons: ['already-published'], units: 0, coreUnits: 0, coreAnchorUnits: 0, census: {} };
+    result.receipt = summarizeRoundupCensus(result);
+    json(path.join(out, 'result.json'), result);
+    return { result, pack: null, post: null };
+  }
   const signals = deps.signals || readLines(path.join(run, 'signals.jsonl'));
   const modelDeadline = Date.now() + 600_000;
   let reasoned = deps.reasoned;
   if (!reasoned) {
     try { reasoned = await (deps.reason || reasonRoundupSignals)(signals, { now, deadline: modelDeadline }); }
-    catch { reasoned = { forms: [], technicalFailure: true,
+    catch (error) { reasoned = { forms: [], technicalFailure: error.code !== 'paid-provider-disabled',
       excluded: signals.map((s) => ({ signalId: s.signalId, sourceId: s.sourceId,
-        reason: 'reason-failed', modelFailure: 'model-error' })) }; }
+        reason: error.code === 'paid-provider-disabled' ? error.code : 'reason-failed',
+        ...(error.code === 'paid-provider-disabled' ? {} : { modelFailure: 'model-error' }) })) }; }
   }
   const forms = reasoned.forms || [];
   writeLines(path.join(out, 'forms.jsonl'), forms);
   const verified = await (deps.verify || verifyRoundupForms)({ signals, forms, now, posts, ...deps.verifyOptions });
   const plan = (deps.plan || planRoundupV2)(verified.items, { now, posts });
   const census = { ...(readIf(path.join(run, 'census.json')) || {}), signalCount: signals.length,
-    formCount: forms.length, admitted: verified.items.length, excluded: [...(reasoned.excluded || []), ...(verified.excluded || [])],
+    formCount: forms.length, admitted: verified.items.length, excluded: [...(reasoned.excluded || []), ...(verified.excluded || []),
+      ...(plan.excluded || []).map(({ reason }) => ({ reason }))],
     units: plan.units, coreUnits: plan.coreUnits, coreAnchorUnits: plan.coreAnchorUnits, reasons: plan.reasons || [] };
   const technicalFailure = Boolean(reasoned.technicalFailure || (reasoned.excluded || []).some((e) => e.reason === 'reason-failed'));
   if (technicalFailure) census.reasons = [...new Set([...census.reasons, 'reason-model-failed'])];
+  if ((reasoned.excluded || []).some((entry) => entry.reason === 'paid-provider-disabled')) census.reasons.push('paid-provider-disabled');
   json(path.join(out, 'verify-report.json'), { admitted: verified.items.map((i) => i.identityKey), excluded: census.excluded });
   json(path.join(out, 'plan.json'), plan);
   let pack = { isoWeek: week.isoWeek, now, signals, forms, units: plan.countedItems || [], stillInEffect: plan.stillInEffect || [], verifyDigest: verified.verifyDigest };
@@ -104,6 +121,7 @@ export async function runRoundupV2(args, deps = {}) {
         census.units = revised.units; census.coreUnits = revised.coreUnits; census.coreAnchorUnits = revised.coreAnchorUnits;
         census.reasons = [...new Set([...census.reasons, ...(revised.reasons || [])])];
         census.excluded.push(...refusal.dropped.map((form) => ({ signalId: form.signalId, recordId: form.recordId, reason: 'private-individual' })));
+        census.excluded.push(...(revised.excluded || []).map(({ reason }) => ({ reason })));
         reviewFindings = redactFindings(reviewFindings, refusal.keys);
         writeLines(path.join(out, 'forms.jsonl'), refusal.forms);
         json(path.join(out, 'verify-report.json'), { admitted: refusal.items.map((i) => i.identityKey), excluded: census.excluded });
@@ -161,6 +179,7 @@ export async function runRoundupV2(args, deps = {}) {
       result.published = true;
     }
   }
+  result.receipt = summarizeRoundupCensus(result);
   json(path.join(out, 'result.json'), result);
   return { result, pack, post };
 }
@@ -223,7 +242,7 @@ function readBusinesses(root) {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     const args = parseRoundupV2Args(process.argv.slice(2));
-    if (args.help) console.log('Usage: roundup-v2-run.mjs --collect --out DIR [--now ISO] | --run DIR --out DIR --root DIR [--now ISO] [--dry-run]');
-    else console.log(JSON.stringify(args.collect ? await collectRoundupV2(args) : (await runRoundupV2(args)).result));
+    if (args.help) console.log('Usage: roundup-v2-run.mjs --collect --out DIR [--now ISO] [--target staging|production] | --run DIR --out DIR --root DIR [--now ISO] [--target staging|production] [--dry-run]');
+    else console.log(JSON.stringify(args.collect ? await collectRoundupV2(args) : (await runRoundupV2(args)).result.receipt));
   } catch (error) { console.error(error.message); process.exitCode = 1; }
 }
