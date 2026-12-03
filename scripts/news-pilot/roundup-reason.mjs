@@ -1,6 +1,12 @@
 import { generateDraftWithModel, parseModelJson, resolveModelProvider } from './draft-model.mjs';
 import { ROUNDUP_SOURCES } from './sources.mjs';
 import { resolveCaptionDates } from './roundup-records.mjs';
+import { assertRoundupModelProvider } from '../content/roundup-mode.mjs';
+
+// Existing structured-roundup reasoning limits, shared across all batches and
+// retries in one edition. These are code constants, never environment knobs.
+export const REASON_MAX_CALLS = 6;
+export const REASON_MAX_TOKENS = 9000;
 
 const KINDS = new Set(['news-update', 'event', 'restriction', 'alert']);
 const TYPES = new Set(['event', 'class', 'concert', 'sports', 'expo', 'community', 'opening', 'closure', 'road', 'transit', 'project', 'news']);
@@ -66,6 +72,7 @@ export async function reasonRoundupSignals(signals, { env = process.env, resolve
   if (!signals.length) return { forms: [], excluded: [] };
   const model = resolved || await resolveModelProvider(env, { prefer: env.ROUNDUP_REASON_PROVIDER || null });
   if (!model.ok) throw new Error(`roundup_reason_model_unavailable:${model.error}`);
+  assertRoundupModelProvider(model);
   const torontoParts = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: 'America/Toronto',
     year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date(now)).map((part) => [part.type, part.value]));
   const referenceDateToronto = `${torontoParts.year}-${torontoParts.month}-${torontoParts.day}`;
@@ -77,7 +84,7 @@ export async function reasonRoundupSignals(signals, { env = process.env, resolve
     const source = sources.get(signal.sourceId);
     return source?.parse === 'ig-post' || ['org', 'project'].includes(source?.identityKind) ? 'first-party-core-lead' : 'other';
   };
-  const maxCalls = 6, batchSize = 5, maxSignals = maxCalls * batchSize;
+  const maxCalls = REASON_MAX_CALLS, batchSize = 5, maxSignals = maxCalls * batchSize;
   const selected = new Set();
   const horizon = new Date(Date.parse(`${referenceDateToronto}T00:00:00Z`) + 14 * 86400000).toISOString().slice(0, 10);
   const urgency = (signal) => {
@@ -126,7 +133,7 @@ export async function reasonRoundupSignals(signals, { env = process.env, resolve
       records: (s.records || []).map((r) => ({ recordId: r.recordId, text: r.text, typed: r.typed })) }));
     const request = { resolved: model, system: SYSTEM,
       userText: JSON.stringify({ referenceNow: now, referenceDateToronto, signals: input }).slice(0, 32_000),
-      maxTokens: 9000 };
+      maxTokens: REASON_MAX_TOKENS };
     const attempt = async () => {
       const remaining = deadline - Date.now();
       if (remaining < 180_000) return { ok: false, error: 'model-deadline' };

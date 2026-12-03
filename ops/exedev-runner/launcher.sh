@@ -177,6 +177,10 @@ if [[ "$mode" == lv-runner-service ]]; then
     [[ "$file" != "/etc/lv-runner-${target}.env" ]] || unset CADENCE_START_ISO_WEEK
     set -a; source "$file"; set +a
   done
+  # A target file must not silently bind the roundup to the other environment.
+  if [[ "$job" == weekly-roundup && "${CONTENT_TARGET:-}" != "$target" ]]; then
+    echo 'roundup target env mismatch' >&2; exit 2
+  fi
   export CONTENT_TARGET="$target"
   if [[ "$target" == production ]]; then
     [[ "${LV_RUNNER_PRODUCTION_ENABLED:-}" == 1 && -z "${CONTENT_SITE_BYPASS:-}" ]] || { echo 'production disabled or bypass set' >&2; exit 1; }
