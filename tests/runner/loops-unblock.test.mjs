@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { runOctoberBackfill, OCTOBER_BACKFILL, diagnosticMessage, gateDiagnostic, classifyCliFailure, summarizeNewsDecision } from '../../ops/exedev-runner/runner.mjs';
-import { createWorld, topic, TOPICS } from './fake-cadence.mjs';
+import { BUSINESSES, createWorld, topic, TOPICS } from './fake-cadence.mjs';
 import { gscEditorialTitle, appendDiscoveredTopics } from '../../scripts/automation/topic-queue.mjs';
 import { toRecord, filterCandidates, buildDedupeState } from '../../scripts/discover-businesses.mjs';
 import { findCorroboratingMembers } from '../../scripts/news-pilot/publish.mjs';
@@ -126,7 +126,7 @@ test('early draft schema rejection logs an actionable bounded message before sub
 test('discovery incident inputs are excluded while grounded category intent remains', async () => {
   assert.equal(gscEditorialTitle('Jukebox Print Toronto Liberty Village Toronto'), null);
   assert.equal(gscEditorialTitle('Goodlife Liberty Village'), null);
-  const r = await appendDiscoveredTopics({ version: 1, topics: [] }, [{ kind: 'blog', source: 'gsc', title: 'Jukebox Print Toronto' }, { kind: 'blog', source: 'gsc', title: 'Liberty Village coffee shops' }]);
+  const r = await appendDiscoveredTopics({ version: 1, topics: [] }, [{ kind: 'blog', source: 'gsc', title: 'Jukebox Print Toronto' }, { kind: 'blog', source: 'gsc', title: 'Liberty Village coffee shops' }], { businesses: BUSINESSES });
   assert.equal(r.added.length, 1); assert.match(r.added[0].title, /Coffee shop directory guide/);
   const privateGym = { title: 'OVO Athletic Centre', type: 'Gym', rating: 4.7, reviews: 103, address: '30 British Columbia Rd, Toronto, ON M6K 3C3', gps_coordinates: { latitude: 43.6329, longitude: -79.42 } };
   assert.deepEqual(filterCandidates([privateGym], 'gyms', buildDedupeState([])), []);

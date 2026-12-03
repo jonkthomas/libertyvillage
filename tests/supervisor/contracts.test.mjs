@@ -18,6 +18,7 @@ import {
 } from '../../scripts/supervisor/pi-session.mjs';
 import { sessionModelMetadata } from './helpers/acceptance-live-proof.mjs';
 import { promotionEnabled } from '../../scripts/automation/promotion-control.mjs';
+import { withTopicSupplyMetadata } from '../../scripts/lib/topic-retirement.mjs';
 import { parseWeeklyOwnerFile, readWeeklyOwner } from '../../scripts/automation/weekly-owner.mjs';
 import { finalizeOwnedPr, finalizeSupervisorTerminal } from '../../scripts/supervisor/terminal-pr.mjs';
 import { latestAuditForSha } from '../../scripts/supervisor/github-monitor.mjs';
@@ -340,6 +341,9 @@ test('staging grounding resolves the exact selected queue entry and rejects miss
   assert.throws(() => readSelectedTopic(queueFile, 'missing'), /missing from the staging topic queue/);
   fs.writeFileSync(queueFile, JSON.stringify({ version: 1, topics: [{ ...topic, rationale: '' }] }));
   assert.throws(() => readSelectedTopic(queueFile, topic.key), /lacks rationale/);
+  fs.writeFileSync(queueFile, JSON.stringify({ version: 1, topics: [withTopicSupplyMetadata(topic,
+    { retired: { at: '2026-12-02T00:00:00.000Z', reason: 'consumed' } })] }));
+  assert.throws(() => readSelectedTopic(queueFile, topic.key), /selected topic is retired/);
 });
 
 test('pi context tools reject absolute and parent traversal outside the session cwd', async () => {

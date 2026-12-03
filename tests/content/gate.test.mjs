@@ -10,7 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { fakeAgent, queueAgent } from './fixtures/agent-sdk-mock.mjs';
-import { GATE_MODEL, MAX_REPAIRS, SCORE_THRESHOLD } from '../../scripts/automation/constants.mjs';
+import { GATE_MODEL, GATE_MODEL_FALLBACKS, MAX_REPAIRS, SCORE_THRESHOLD } from '../../scripts/automation/constants.mjs';
 import { evaluateRepairProgress } from '../../scripts/automation/recovery.mjs';
 import { preflightDecision } from '../../scripts/automation/preflight.mjs';
 import { evaluateVerdict } from '../../scripts/automation/policy.mjs';
@@ -233,6 +233,9 @@ test('B3 pass -> publish -> deploy -> smoke -> one Slack line, not repeated on r
     const out = await gate(db, site, id, PASS);
     assert.equal(out.exitCode, 0, JSON.stringify(out.result));
     assert.deepEqual([out.result.state, out.result.decision, out.result.overall, out.result.repairs, out.result.deploy, out.result.smoke, out.result.notified], ['published', 'go', 8.5, 0, 'requested', 'passed', true]);
+    // A primary-judged publish names the judge and is not marked as fallback.
+    assert.equal(out.result.model, GATE_MODEL);
+    assert.equal('judgedByFallback' in out.result, false);
     assert.equal(out.result.published[0].url, `${site.origin}/directory/${BIZ.slug}`);
     assert.equal(typeof out.result.liveSeq, 'number');
     const published = (sid) => site.state.slack.filter((text) => text.endsWith(`\nRef: submission #${sid}`));
@@ -255,6 +258,24 @@ test('B3 pass -> publish -> deploy -> smoke -> one Slack line, not repeated on r
     assert.equal(Number(rounds[0].overall), 8.5);
     assert.equal(items[0].smoke, 'passed');
     assert.equal((await liveRecord(db, 'businesses', BIZ.slug)).description, edited.description);
+  });
+});
+
+test('B3 fallback-judged publish records the fallback judge in the receipt and round history', async () => {
+  await withSite(async (db, site) => {
+    const edited = { ...BIZ, description: `${BIZ.description} Wheelchair-accessible entrance.` };
+    const id = await submitEdit(db, edited, 'fallback-judge');
+    // A real (non-scripted) review whose verdict was written by the first
+    // fallback model — the shape runGate returns when the primary is
+    // unavailable and GATE_MODEL_FALLBACKS[0] judges. The success receipt must
+    // make the fallback approval visible (eval P1 + doomsday D4).
+    const out = await gate(db, site, id, undefined, { review: async ({ contentSha }) => ({ overall: 8.5, findings: [], model: GATE_MODEL_FALLBACKS[0], commit_sha: contentSha }) });
+    assert.equal(out.exitCode, 0, JSON.stringify(out.result));
+    assert.equal(out.result.state, 'published');
+    assert.equal(out.result.model, GATE_MODEL_FALLBACKS[0]);
+    assert.equal(out.result.judgedByFallback, true);
+    const { rounds } = await store.getSubmission(db, id);
+    assert.equal(rounds[0].verdict.model, GATE_MODEL_FALLBACKS[0]);
   });
 });
 

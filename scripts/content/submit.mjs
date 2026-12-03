@@ -22,6 +22,7 @@ import { fromFile, keyOf, recordSha, registry, serialize } from './canonical.mjs
 import { roundupCoverageErrors, ROUNDUP_COVERAGE_MAX_KEYS, validateRecord } from './validate.mjs';
 import { createSubmission, getSubmission, readLive, resolveAssets, ValidationError } from './store.mjs';
 import { prepareImages } from './images.mjs';
+import { discoveryIntentState, validTopicRetirement } from '../automation/topic-queue.mjs';
 
 const MANUAL_DATASETS = Object.freeze(['businesses', 'posts', 'buildings', 'neighborhoods', 'services', 'topics', 'guide-hub']);
 export const BLOG_LIVE_MAX_AGE_MS = 36 * 60 * 60 * 1000;
@@ -44,7 +45,7 @@ export const KIND_RULES = Object.freeze({
   'blog-live': { datasets: { posts: INSERT }, min: 1, max: 1, lint: true, submitted: true, images: true },
   news: { datasets: { posts: INSERT }, min: 1, max: 1, lint: true, news: true },
   roundup: { datasets: { posts: INSERT }, min: 1, max: 1, lint: true, roundup: true },
-  'topic-discovery': { datasets: { 'topic-queue': INSERT }, min: 1, max: 25, queue: true },
+  'topic-discovery': { datasets: { 'topic-queue': EDIT }, min: 1, max: 25, queue: true },
   seo: {
     datasets: Object.fromEntries(['services', 'topics', 'neighborhoods', 'buildings', 'guide-hub', 'businesses', 'posts'].map((d) => [d, EDIT])),
     min: 1, max: 15, maxInserts: 2, images: true,
@@ -140,9 +141,17 @@ export function checkRecordPolicy({ kind, item, ctx = {}, live = {}, deps = {} }
   errors.push(...roundupCoverageIntegrityErrors({ kind, item, ctx, live }));
   if (rules.queue) {
     const queue = Array.isArray(live['topic-queue']) ? live['topic-queue'] : [];
-    if (queue.some((entry) => entry?.key === item.key)) errors.push('duplicate topic key already in the live queue');
-    const title = normalizeTitle(record?.title);
-    if (title && queue.some((entry) => normalizeTitle(entry?.title) === title)) errors.push('duplicate topic title already in the live queue');
+    if (item.op === 'update') {
+      const original = queue.find((entry) => entry.key === item.key);
+      if (!validTopicRetirement(original, record, { queue, businesses: live.businesses ?? [], publishedPosts: live.posts ?? [], services: live.services ?? [], guides: live.topics ?? [],
+        redirects: ctx.topicSupply?.redirects ?? [], consumedFingerprints: ctx.topicSupply?.consumedFingerprints ?? [] })) {
+        errors.push('topic-discovery may not update topic-queue except verified duplicate/consumed retirement');
+      }
+    } else {
+      if (queue.some((entry) => entry?.key === item.key)) errors.push('duplicate topic key already in the live queue');
+      const title = normalizeTitle(record?.title);
+      if (title && queue.some((entry) => normalizeTitle(entry?.title) === title)) errors.push('duplicate topic title already in the live queue');
+    }
   }
   if (rules.images && typeof deps.checkImages === 'function') errors.push(...deps.checkImages(item));
   return { errors, lint, ...(warnings.length ? { warnings } : {}) };
@@ -754,6 +763,14 @@ async function buildContext({ db, kind, opts, items, clock, idempotencyKey, live
   if (opts.sourcePack !== undefined && kind !== 'blog') throw new ValidationError('--source-pack is only for blog');
   if (opts.igRefetch !== undefined && kind !== 'roundup') throw new ValidationError('--ig-refetch is only for roundup');
   if (opts.sourcePack === true) throw new ValidationError('--source-pack requires a file');
+  if (kind === 'topic-discovery') {
+    const prior = (await db.query('select context from content.submissions where idempotency_key=$1', [idempotencyKey])).rows[0];
+    if (prior) return prior.context;
+    const now = new Date(clock());
+    const { consumedFingerprints } = await discoveryIntentState(db, { now });
+    const { siteRedirects } = await import('./redirects.mjs');
+    return { now: now.toISOString(), topicSupply: { consumedFingerprints, redirects: await siteRedirects() } };
+  }
   if (kind === 'blog-live') {
     if (!opts.topicKey || opts.topicKey === true) throw new ValidationError('blog-live requires --topic-key');
     if (!opts.generatedAt || opts.generatedAt === true) throw new ValidationError('blog-live requires --generated-at');

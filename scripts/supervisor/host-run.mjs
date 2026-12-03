@@ -4,6 +4,7 @@ import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { github, paged } from '../automation/github.mjs';
 import { isExactSha } from '../automation/policy.mjs';
+import { topicSupplyMetadata } from '../lib/topic-retirement.mjs';
 import {
   matchWeeklyOwnerEnv, parseWeeklyOwnerFile, resolveWeeklyOwner as resolveCanonicalWeeklyOwner,
 } from '../automation/weekly-owner.mjs';
@@ -204,6 +205,7 @@ export function readSelectedTopic(queueFile, topicKey) {
   if (queue?.version !== 1 || !Array.isArray(queue.topics)) throw new Error('trusted topic queue must use schema version 1');
   const topic = queue.topics.find((entry) => entry?.key === topicKey);
   if (!topic) throw new Error(`selected topic is missing from the staging topic queue: ${topicKey}`);
+  if (topicSupplyMetadata(topic).retired) throw new Error(`selected topic is retired: ${topicKey}`);
   for (const field of ['key', 'title', 'source', 'rationale']) {
     if (typeof topic[field] !== 'string' || !topic[field].trim()) throw new Error(`selected topic lacks ${field}: ${topicKey}`);
   }

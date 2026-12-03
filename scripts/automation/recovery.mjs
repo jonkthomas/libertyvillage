@@ -6,6 +6,7 @@
 // human-visible terminal state, never in a retry loop.
 import { MAX_REPAIRS, MAX_TRANSIENT_RETRIES, TRUSTED_PR_AUTHORS } from './constants.mjs';
 import { isExactSha } from './policy.mjs';
+import { topicSupplyMetadata } from '../lib/topic-retirement.mjs';
 
 const HOUR_MS = 60 * 60 * 1000;
 
@@ -273,6 +274,7 @@ export function selectNextTopic(queue, state, now) {
   const eligible = [];
   for (let index = 0; index < list.length; index += 1) {
     const entry = list[index];
+    if (topicSupplyMetadata(entry).retired) continue;
     const topic = topics[entry.key] ?? emptyTopicState();
     if (isTopicAbandoned(topic, now)) continue;
     if (topic.consumed === true) continue;

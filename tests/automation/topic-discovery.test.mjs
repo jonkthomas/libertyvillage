@@ -6,11 +6,16 @@ import { buildSourcePack } from '../../scripts/automation/blog-source-pack.mjs';
 
 import { isGeneratorKind } from '../../scripts/automation/candidate-state.mjs';
 import {
-  appendDiscoveredTopics, buildSerpApiPaaEntries, checkTopicGroundability,
+  appendDiscoveredTopics as admitTopics, buildSerpApiPaaEntries, checkTopicGroundability,
   reserveGuideEligibility, intentFingerprint, discoverTopics,
 } from '../../scripts/automation/topic-queue.mjs';
 import { classifyFindings, preflightDecision } from '../../scripts/automation/preflight.mjs';
 import { GATE_MODEL, KIND_POLICIES } from '../../scripts/automation/constants.mjs';
+
+// Admission now requires fresh directory evidence even in the older
+// normalization/dedup regressions; never silently bypass qualification.
+const directory = JSON.parse(readFileSync(new URL('../../data/businesses.json', import.meta.url)));
+const appendDiscoveredTopics = (queue, discoveries, options = {}) => admitTopics(queue, discoveries, { businesses: directory, ...options });
 
 // Published posts from the live export that are absent from the committed export.
 const brandPosts = [
@@ -161,7 +166,7 @@ test('near-paraphrase PAA questions collapse to one topic before submission', as
   assert.equal(nextWeek.added.length, 0, 'a paraphrase of an already queued topic stays out');
 });
 
-test('a paraphrase of a published post is not queued; distinct intents all survive', async () => {
+test('published paraphrases are not queued; distinct intents also need directory evidence', async () => {
   const publishedPosts = [{ title: 'Is Liberty Village, Toronto a Good Area to Live In?', slug: 'is-liberty-village-toronto-a-good-area' }];
   const result = await appendDiscoveredTopics({ version: 1, topics: [] }, [
     { kind: 'blog', title: 'Is Liberty Village, Toronto A Nice Area?', source: 'serpapi', rationale: 'PAA' },
@@ -173,13 +178,11 @@ test('a paraphrase of a published post is not queued; distinct intents all survi
     { kind: 'blog', title: 'What To Do In Liberty Village, Toronto In Winter?', source: 'serpapi', rationale: 'PAA' },
   ], { publishedPosts });
   assert.deepEqual(result.added.map((entry) => entry.title), [
-    'Is Liberty Village Safe?',
-    'How Expensive Is Liberty Village, Toronto?',
-    'Is Liberty Village Walkable?',
     'Is Liberty Village Good For Families?',
     'What Is The Best Place To Eat In Liberty Village, Toronto?',
     'What To Do In Liberty Village In Winter?',
   ]);
+  assert.equal(result.rejected['insufficient-directory-evidence'], 3, 'directory facts do not establish safety, neighbourhood cost or walkability');
 });
 
 test('every place-to-live wording collapses to one livability topic; other intents stay distinct', async () => {
@@ -258,10 +261,10 @@ test('a failing PostHog source is reported, never silent', async (t) => {
   process.env.POSTHOG_PERSONAL_API_KEY_LIBERTYVILLAGE = 'test-token';
   globalThis.fetch = async () => ({ ok: false, status: 500, json: async () => ({}) });
   const warn = t.mock.method(console, 'warn', () => {});
-  const found = await discoverTopics({ now: new Date('2026-10-26T10:00:00Z') });
+  const found = await discoverTopics({ now: new Date('2026-10-26T10:00:00Z'), businesses: [] });
   assert.deepEqual(found, []);
-  assert.equal(warn.mock.callCount(), 1);
-  assert.match(String(warn.mock.calls[0].arguments[0]), /^topic discovery: PostHog source failed: /);
+  assert.equal(warn.mock.callCount(), 2);
+  assert.ok(warn.mock.calls.some((call) => /^topic discovery: PostHog source failed: /.test(String(call.arguments[0]))));
 });
 
 test('unsupported GSC themes stay out while PostHog titles retain their source', async () => {
@@ -429,7 +432,7 @@ test('#261 history alias retains current events, other subjects and distinct loc
   ];
   const guides = [{ slug: 'history-of-liberty-village' }];
   for (const title of titles) {
-    assert.equal(checkTopicGroundability({ title, kind: 'blog', guides }).reason, 'groundable', title);
+    assert.equal(checkTopicGroundability({ title, kind: 'blog', guides }).reason, /\bevents\b/.test(title) ? 'unsupported event premise' : 'groundable', title);
   }
   assert.equal(checkTopicGroundability({
     title: 'Why Is It Called Liberty Village Toronto?', kind: 'blog',
@@ -439,7 +442,7 @@ test('#261 history alias retains current events, other subjects and distinct loc
   const discoveries = [titles[0], titles[2], titles[3]];
   const result = await appendDiscoveredTopics({ version: 1, topics: [] },
     discoveries.map(title => ({ title, kind: 'blog', source: 'serpapi', rationale: 'PAA' })), { guides });
-  assert.equal(result.added.length, discoveries.length);
+  assert.equal(result.added.length, 2, 'event occurrence is no longer admitted from directory facts');
 });
 
 test('#256 visitor stay aliases use the published guide and discovery keeps its URL', async () => {
@@ -491,7 +494,8 @@ test('#256 stay alias retains qualified visitor intents and separates resident l
   }).reason, 'groundable');
   const result = await appendDiscoveredTopics({ version: 1, topics: [] },
     titles.map(title => ({ title, kind: 'blog', source: 'serpapi', rationale: 'PAA' })), { guides });
-  assert.equal(result.added.length, titles.length);
+  assert.equal(result.added.length, titles.length - 2);
+  assert.equal(result.rejected['unsupported-operational-premise'], 2, 'address and facility parking require matching facts');
 });
 
 test('#254 generic dining aliases duplicate the restaurant hub or either existing restaurant post', () => {

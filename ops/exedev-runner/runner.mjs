@@ -5,6 +5,8 @@ import { spawnSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { constants as osConstants } from 'node:os';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { setTimeout as wait } from 'node:timers/promises';
 
 // The installed runner is a standalone file; keep its path allowlist local.
 function refreshFileFor(dataset = 'posts') {
@@ -164,10 +166,20 @@ export function diagnosticMessage(value, env = process.env) {
   }
   return text.replace(/(?:https?|postgres(?:ql)?):\/\/[^\s"'<>]+/gi, '[url]')
     .replace(/\b(?:sk-[\w-]{12,}|gh[pousr]_[\w]{12,}|github_pat_[\w]+|xox[baprs]-[\w-]+)/g, '[redacted]')
-    .replace(/(?:Bearer\s+|(?:api[_-]?key|token|password|secret)\s*[:=]\s*)[^\s,;]+/gi, '[redacted]')
+    .replace(/Bearer\s+[^\s,;"'}]+/gi, '[redacted]')
+    .replace(/["']?(?:api[_-]?key|token|password|secret|authorization)["']?\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')/gi, '[redacted]')
+    .replace(/["']?(?:api[_-]?key|token|password|secret|authorization)["']?\s*[:=]\s*["']?[^\s,;"'}]+/gi, '[redacted]')
     .replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, 2048) || undefined;
 }
-export function classifyCliFailure(binary, args, result) {
+function cliOperation(args) {
+  const command = args[1];
+  const subs = command === 'cadence' ? ['preflight', 'reserve-budget', 'reserve', 'renew', 'release', 'attempt', 'attach', 'outcome', 'count', 'consumed', 'unresolved', 'evidence-claim', 'evidence-get', 'evidence-list', 'evidence-unresolved', 'evidence-state', 'evidence-retry', 'current-live', 'evidence-live', 'deadline', 'deliver-alerts', 'status']
+    : command === 'refresh' ? ['evaluate', 'plan', 'reserve', 'submit', 'close', 'rollback', 'list'] : [];
+  if (subs.includes(args[2])) return `${command}-${args[2]}`;
+  return ['cadence', 'refresh', 'migrate', 'seed', 'submit', 'gate', 'deploy', 'unpublish', 'rollback', 'gc-assets', 'reset', 'export', 'lookup', 'show', 'list', 'pending', 'stats', 'restore-snapshot', 'verify-parity', 'history'].includes(command) ? command : 'unknown-cli';
+}
+
+export function classifyCliFailure(binary, args, result, env = process.env) {
   if (path.basename(binary) !== 'node' || args[0] !== 'scripts/content/cli.mjs') return null;
   const classes = new Map([
     ['ValidationError', ['cli-validation', 'fix-source']], ['ConflictError', ['cli-conflict', 'reload-snapshot']],
@@ -176,6 +188,7 @@ export function classifyCliFailure(binary, args, result) {
     ['ETIMEDOUT', ['cli-network', 'retry-original-slot']], ['ENOTFOUND', ['cli-network', 'retry-original-slot']],
     ['EAI_AGAIN', ['cli-network', 'retry-original-slot']], ['57P01', ['cli-database', 'retry-original-slot']],
     ['CadenceSchemaError', ['cli-schema', 'check-cadence-migrations']],
+    ['GateModelUnavailable', ['gate-model-unavailable', 'inspect-gate-model']],
     ['42P01', ['cli-schema', 'check-cadence-migrations']],
     ['3D000', ['cli-database-target', 'check-binding']],
     ['42501', ['cli-permission', 'check-database-role']],
@@ -185,26 +198,77 @@ export function classifyCliFailure(binary, args, result) {
   if (typeof stdout === 'string' && Buffer.byteLength(stdout) <= 8192) {
     try { payload = JSON.parse(stdout.trim()); } catch { /* no safe envelope */ }
   }
-  let classification = typeof payload?.error === 'string' ? classes.get(payload.error) : null;
+  const operation = cliOperation(args);
+  // pg-pool replaces a timed-out handshake with Error (no SQLSTATE/code).
+  // A generic ETIMEDOUT or a statement timeout is insufficient evidence.
+  const connectTimeout = payload?.error === 'Error' && payload.message === 'Connection terminated due to connection timeout'
+    || operation === 'cadence-preflight' && payload?.error === 'ETIMEDOUT' && typeof payload.message === 'string' && /^connect ETIMEDOUT(?:\s|$)/.test(payload.message);
+  let classification = connectTimeout ? ['cli-db-connect-timeout', `inspect-${operation}`]
+    : typeof payload?.error === 'string' ? classes.get(payload.error) : null;
   if (!classification && payload?.error === 'Error' && typeof payload.message === 'string' && payload.message.length <= 2048) {
     if (/\b(?:HTTP|status)\s*5\d\d\b/i.test(payload.message)) classification = ['cli-server', 'retry-original-slot'];
     else if (/^(?:fetch failed|network error|connect ECONNRESET|socket hang up)$/i.test(payload.message)) classification = ['cli-network', 'retry-original-slot'];
   }
   if (!classification && result.error?.code === 'ETIMEDOUT') classification = ['cli-timeout', 'retry-original-slot'];
-  classification ??= ['cli-operation', 'inspect-run-slot'];
-  return { reason: classification[0], action: classification[1], exit: Number.isInteger(result.status) ? result.status : null,
-    ...(payload?.error === 'ValidationError' && diagnosticMessage(payload.message) ? { message: diagnosticMessage(payload.message) } : {}) };
+  classification ??= ['cli-operation', `inspect-${operation}`];
+  // Project the error envelope, never raw stdout or nested conflicts/content.
+  // 64 ASCII code chars + 500 redacted message chars keep it below 2 KiB,
+  // including UTF-8 and JSON escaping. Oversized/unstructured stdout is omitted.
+  const code = typeof payload?.error === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(payload.error)
+    ? diagnosticMessage(payload.error, env)?.slice(0, 64) : null;
+  const envelopeMessage = code && code !== 'ConflictError' ? diagnosticMessage(payload.message, env)?.slice(0, 500) : undefined;
+  const errorEnvelope = code ? { error: code, ...(envelopeMessage ? { message: envelopeMessage } : {}) }
+    : { error: 'unavailable', reason: typeof stdout === 'string' && Buffer.byteLength(stdout) > 8192 ? 'oversized' : 'not-error-envelope' };
+  const errorCode = connectTimeout && code === 'Error' ? 'PG_CONNECT_TIMEOUT' : code ?? result.error?.code ?? 'unknown';
+  const message = payload?.error === 'ValidationError' ? diagnosticMessage(payload.message, env) : undefined;
+  // Stderr remains separate; neither envelope nor excerpt is sent to Slack.
+  const excerpt = message ? undefined : diagnosticMessage([
+    payload?.error === 'GateModelUnavailable' && typeof payload?.message === 'string' ? payload.message.slice(0, 600) : '',
+    String(result.stderr ?? '').split('\n').filter(Boolean).slice(-20).join('\n'),
+  ].filter(Boolean).join(' | '), env)?.slice(0, 500);
+  return { reason: classification[0], action: classification[1], operation, errorCode, errorEnvelope,
+    exit: Number.isInteger(result.status) ? result.status : null,
+    ...(Number.isFinite(result.elapsedMs) ? { elapsedMs: result.elapsedMs } : {}),
+    ...(message ? { message } : {}), ...(excerpt ? { excerpt } : {}) };
 }
 
-export function command(binary, args, { cwd, env, allowExit = [] } = {}) {
+export function command(binary, args, { cwd, env, allowExit = [], onFailure } = {}) {
+  const start = performance.now();
   const result = spawnSync(binary, args, { cwd, env, encoding: 'utf8', maxBuffer: 2 * 1024 * 1024, timeout: 45 * 60_000 });
+  const elapsedMs = Math.round(performance.now() - start);
+  const failed = result.error || result.status !== 0;
+  const cliFailure = failed ? classifyCliFailure(binary, args, { ...result, elapsedMs }, { ...process.env, ...env }) : null;
+  if (cliFailure) onFailure?.(cliFailure); // Includes allowed nonzero exits and caught refill errors.
   if (result.error || (result.status !== 0 && !allowExit.includes(result.status))) {
     const failure = new Error(`${path.basename(binary)} ${args[0] ?? ''} exit ${result.status ?? 'signal'}`);
-    failure.cliFailure = classifyCliFailure(binary, args, result);
+    failure.cliFailure = cliFailure;
     failure.code = result.error?.code;
     throw failure;
   }
-  return { code: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
+  return { code: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '', elapsedMs, ...(cliFailure ? { cliFailure } : {}) };
+}
+
+// This sole retry entry point constructs ONLY the read-only schema inspection.
+// openDb/current_database + preflightCadenceSchema execute SELECTs; no slot,
+// content, gate, deployment or notification mutation can run in this step.
+export async function runCadencePreflight(target, { cliCall = cli, log = () => {}, wait: delay = wait } = {}) {
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const start = performance.now();
+    try {
+      const result = cliCall(['cadence', 'preflight', '--target', target]);
+      log('cadence-preflight-attempt', { operation: 'cadence-preflight', attempt, exit: result.code, errorCode: null,
+        elapsedMs: result.elapsedMs ?? Math.round(performance.now() - start) });
+      return result;
+    } catch (error) {
+      const detail = error?.cliFailure;
+      log('cadence-preflight-attempt', { operation: 'cadence-preflight', attempt,
+        elapsedMs: Math.round(performance.now() - start), ...detail });
+      if (attempt !== 1 || detail?.reason !== 'cli-db-connect-timeout' || detail.operation !== 'cadence-preflight') throw error;
+      log('cadence-preflight-retry', { operation: 'cadence-preflight', attempt: 2, waitMs: 45000,
+        elapsedMs: detail.elapsedMs, errorCode: detail.errorCode, exit: detail.exit });
+      await delay(45000);
+    }
+  }
 }
 
 // Only the bounded source-unavailable lines a discovery script prints, never raw stderr.
@@ -215,11 +279,16 @@ export function sourceWarnings(stderr) {
 
 export function parseJson(text) { return JSON.parse(text.trim()); }
 export function gateDiagnostic(result) {
-  if (![1, 2].includes(result.code) || typeof result.stdout !== 'string' || Buffer.byteLength(result.stdout) > 32768) return {};
+  // Exit 0 is included: the success receipt carries the judging model (and D4
+  // judgedByFallback), so a silent judge downgrade stays visible in the log.
+  if (![0, 1, 2].includes(result.code) || typeof result.stdout !== 'string' || Buffer.byteLength(result.stdout) > 32768) return {};
   try {
     const receipt = parseJson(result.stdout);
     const message = diagnosticMessage(receipt.message);
-    return { ...(typeof receipt.decision === 'string' && /^[a-z-]{1,40}$/.test(receipt.decision) ? { decision: receipt.decision } : {}), ...(message ? { message } : {}) };
+    return { ...(typeof receipt.decision === 'string' && /^[a-z-]{1,40}$/.test(receipt.decision) ? { decision: receipt.decision } : {}),
+      ...(typeof receipt.model === 'string' && /^[\w.-]{1,40}\/[\w.-]{1,60}$/.test(receipt.model) ? { model: receipt.model } : {}),
+      ...(receipt?.judgedByFallback === true ? { judgedByFallback: true } : {}),
+      ...(message ? { message } : {}) };
   } catch { return {}; }
 }
 export function summarizeNewsDecision(result, discovery = null) {
@@ -290,16 +359,30 @@ function censusWords(census) {
 
 export function alertText(args, plain) {
   const generic = `${args.job} did not finish (${args.target}). Details are in the weekly report.\nRef: run ${args.slot}`;
+  // D4: the fallback-judge notice is a success-path alert — the generic
+  // "did not finish" line must never be used for it. With the formatter it
+  // renders through plainAlertText; without it, a one-liner still fires.
+  if (args.fallbackJudge && !plain) {
+    return `${args.job} on ${args.target} published via fallback judge ${args.fallbackJudge}.\nRef: run ${args.slot}`;
+  }
   if (!plain) return generic;
   // A partial map (missing export) or a throwing formatter must never drop the alert.
   try { return plainAlertText(args, plain) || generic; } catch { return generic; }
 }
 
-function plainAlertText({ job, target, slot, reason = null, codeSuggestion = false, holdCensus = null, holdWeek = null, stuckSubmissionId = null, exhaustedLabel = null }, plain) {
+function plainAlertText({ job, target, slot, reason = null, codeSuggestion = false, holdCensus = null, holdWeek = null, stuckSubmissionId = null, exhaustedLabel = null, fallbackJudge = null }, plain) {
   const stuck = Number.isSafeInteger(stuckSubmissionId) && stuckSubmissionId > 0;
   const { explain, jobName, siteName, slackBody, midSentence } = plain;
   const site = siteName(target);
   const ref = `run ${slot}`;
+  if (fallbackJudge) {
+    return slackBody({
+      what: `${jobName(job)} on ${site} published via fallback judge ${fallbackJudge}.`,
+      why: 'The primary gate model was unavailable, so a configured fallback model approved the publication.',
+      todo: 'Nothing to do. Check the gate model catalog if this repeats.',
+      link: plain.LINKS.digest, ref,
+    });
+  }
   if (exhaustedLabel) {
     const e = explain('backfill exhausted');
     const day = DATE_LABEL.test(exhaustedLabel) ? dayLabel(exhaustedLabel) : 'one October date';
@@ -322,10 +405,10 @@ function plainAlertText({ job, target, slot, reason = null, codeSuggestion = fal
   return slackBody({ what: `${jobName(job)} on ${site}: ${midSentence(e.title)}. ${e.cause}`, why: e.impact, todo: e.action, link: e.link, ref });
 }
 
-export async function alertFailure({ webhook, job, target, slot, reason = null, codeSuggestion = false, holdCensus = null, holdWeek = null, stuckSubmissionId = null, exhaustedLabel = null }, fetchImpl = fetch) {
+export async function alertFailure({ webhook, job, target, slot, reason = null, codeSuggestion = false, holdCensus = null, holdWeek = null, stuckSubmissionId = null, exhaustedLabel = null, fallbackJudge = null }, fetchImpl = fetch) {
   if (!webhook) return false;
   try {
-    const text = alertText({ job, target, slot, reason, codeSuggestion, holdCensus, holdWeek, stuckSubmissionId, exhaustedLabel }, await loadPlainEnglish());
+    const text = alertText({ job, target, slot, reason, codeSuggestion, holdCensus, holdWeek, stuckSubmissionId, exhaustedLabel, fallbackJudge }, await loadPlainEnglish());
     const response = await fetchImpl(webhook, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text }), signal: AbortSignal.timeout(10_000) });
     return response.ok;
   } catch { return false; }
@@ -337,10 +420,13 @@ const logRoot = process.env.LV_RUNNER_LOG_ROOT || '/var/log/lv-runner';
 const node = process.execPath;
 const gitEnv = childEnv(process.env, ['PATH', 'HOME', 'LANG', 'TZ']);
 const logLine = (file, event, details = {}) => fs.appendFileSync(file, `${JSON.stringify({ at: new Date().toISOString(), event, ...details })}\n`, { mode: 0o600 });
+const cliFailureLog = new AsyncLocalStorage();
 
-function cli(args, root = repo, allowed = []) {
-  return command(node, ['scripts/content/cli.mjs', ...args], { cwd: root, env: refreshCommandEnv(process.env, args), allowExit: allowed });
+export function contentCli(args, { root = repo, allowed = [], log = cliFailureLog.getStore(), env = process.env } = {}) {
+  return command(node, ['scripts/content/cli.mjs', ...args], { cwd: root, env: refreshCommandEnv(env, args), allowExit: allowed,
+    onFailure: (detail) => { if (log) logLine(log, 'cli-failure', detail); } });
 }
+const cli = (args, root = repo, allowed = []) => contentCli(args, { root, allowed });
 
 function checkout(target, log) {
   if (!fs.existsSync(path.join(repo, '.git'))) {
@@ -401,7 +487,7 @@ export function runScopedEvidenceSource(category, log, execute = command) {
   return parseDiscoveryOutcome(result.stdout, category);
 }
 
-function discoverEvidence(evidence, category, target, log, allowSource = true) {
+function discoverEvidence(evidence, category, target, log, allowSource = true, notifications = null) {
   const key = evidence.discovery_key;
   const find = () => parseJson(cli(['lookup', '--idempotency-key', key, '--target', target]).stdout);
   let found = find();
@@ -419,7 +505,7 @@ function discoverEvidence(evidence, category, target, log, allowSource = true) {
   if (found.submissionId == null || found.kind !== 'business') throw new Error('discovery submission missing');
   const gateResult = gateEvidenceSubmission(found.submissionId, target,
     `runner:weekly-blog-evidence#${evidence.original_key.slice(-16)}`,
-    (args, allowExit) => cli(args, repo, allowExit), (event, details) => logLine(log, event, details));
+    (args, allowExit) => cli(args, repo, allowExit), (event, details) => logLine(log, event, details), notifications);
   if (gateResult.state !== 'smoked') return gateResult;
   const verifiedSlugs = liveBusinessSlugs(found.submissionId, target);
   return verifiedSlugs.length ? { state: 'smoked', submissionId: found.submissionId, verifiedSlugs } : { state: 'empty' };
@@ -602,7 +688,7 @@ const GENERATOR_VALIDATION_CODES = new Set([
   'invalid-pack-header', 'invalid-fingerprint', 'invalid-check-time', 'future-generated-at',
   'invalid-max-age', 'stale-generated-at', 'missing-businesses', 'invalid-source-count',
   'invalid-source-inventory', 'invalid-source', 'invalid-claims', 'invalid-premise-claims',
-  'stale-internal-inventory', 'invalid-image-inventory', 'unsupported-premise',
+  'stale-internal-inventory', 'invalid-image-inventory', 'unsupported-premise', 'unsupported-directory-facet',
   'reserve-fact-floor', 'source-pack-size-limit', 'source-pack-sidecar-changed', 'missing-draft', 'storage',
   'draft-must-use-real-publish-date', 'no-attributed-business', 'business-outside-pack',
   'draft-changed-topic', 'draft-dropped-premise', 'invalid-relatedPosts',
@@ -638,7 +724,7 @@ function noPostError(diagnostic) {
   return error;
 }
 
-function submitAndGate(job, target, slot, log, extra = [], onSubmission = null) {
+function submitAndGate(job, target, slot, log, extra = [], onSubmission = null, notifications = null) {
   const kind = JOBS[job].kind;
   const identity = slotKey(job, target, slot);
   const actor = `runner:${job}#${slot}`;
@@ -648,12 +734,15 @@ function submitAndGate(job, target, slot, log, extra = [], onSubmission = null) 
   logLine(log, 'submission', { id });
   if (id == null) return { id: null, success: true };
   onSubmission?.(id);
-  return gate(id, target, actor, log);
+  return gate(id, target, actor, log, notifications);
 }
 
-function gate(id, target, actor, log) {
+function gate(id, target, actor, log, notifications = null) {
   const result = cli(['gate', '--submission', String(id), '--target', target, '--actor', actor], repo, [2, 3]);
-  logLine(log, 'gate', { id, exit: result.code, ...gateDiagnostic(result) });
+  const diagnostic = gateDiagnostic(result);
+  logLine(log, 'gate', { id, exit: result.code, ...diagnostic });
+  // D4: a fallback-approved publish is surfaced as a notification, never a block.
+  if (diagnostic.judgedByFallback && notifications) notifications.fallbackJudge ??= diagnostic.model;
   if (result.code === 2) throw new Error('gate blocked or rejected');
   if (result.code === 3) {
     const resume = cli(['deploy', '--target', target], repo, [3]);
@@ -666,12 +755,12 @@ function gate(id, target, actor, log) {
   return { id, success: true };
 }
 
-function lookup(job, target, slot, log) {
+function lookup(job, target, slot, log, notifications = null) {
   const found = parseJson(cli(['lookup', '--idempotency-key', slotKey(job, target, slot), '--target', target]).stdout);
   if (found.submissionId == null) return null;
   if (found.kind !== JOBS[job].kind) throw new Error('idempotency kind mismatch');
   logLine(log, 'resume', { id: found.submissionId });
-  return gate(found.submissionId, target, `runner:${job}#${slot}`, log);
+  return gate(found.submissionId, target, `runner:${job}#${slot}`, log, notifications);
 }
 
 function readJson(file) { return JSON.parse(fs.readFileSync(file, 'utf8')); }
@@ -719,7 +808,10 @@ function gateState(deps, target, id, actor) {
   // operational failures (e.g. a failed notification). Never let a later
   // `show` of the terminal state hide the original transport failure.
   const result = deps.cli(['gate', '--submission', String(id), '--target', target, '--actor', actor], [1, 2, 3]);
-  deps.log('gate', { id, exit: result.code, ...gateDiagnostic(result) });
+  const diagnostic = gateDiagnostic(result);
+  deps.log('gate', { id, exit: result.code, ...result.cliFailure, ...diagnostic });
+  // D4: surface a fallback-approved publish; the notification never blocks it.
+  if (diagnostic.judgedByFallback) deps.onFallbackJudge?.(diagnostic.model);
   if (result.code === 1) {
     let receipt;
     if (typeof result.stdout === 'string' && Buffer.byteLength(result.stdout) <= 8192) {
@@ -728,7 +820,7 @@ function gateState(deps, target, id, actor) {
     if (Number(receipt?.submissionId) !== Number(id) || receipt?.state !== 'error'
       || receipt?.decision !== 'error' || receipt?.notified !== true || receipt?.error) {
       const failure = new Error('content gate failed');
-      failure.cliFailure = classifyCliFailure(node, ['scripts/content/cli.mjs', 'gate'], { stdout: result.stdout, status: 1 });
+      failure.cliFailure = result.cliFailure ?? classifyCliFailure(node, ['scripts/content/cli.mjs', 'gate'], { stdout: result.stdout, stderr: result.stderr, status: 1, elapsedMs: result.elapsedMs });
       throw failure;
     }
   }
@@ -748,8 +840,8 @@ function gateState(deps, target, id, actor) {
 // Business discovery shares the cadence gate's bounded terminal-error receipt.
 // A durable, notified `error` closes this evidence attempt so another topic can
 // proceed; an operational exit 1 remains an error, never fabricated evidence.
-export function gateEvidenceSubmission(id, target, actor, cliCall, log = () => {}) {
-  const result = gateState({ cli: cliCall, log }, target, id, actor);
+export function gateEvidenceSubmission(id, target, actor, cliCall, log = () => {}, notifications = null) {
+  const result = gateState({ cli: cliCall, log, ...(notifications ? { onFallbackJudge: (model) => { notifications.fallbackJudge ??= model; } } : {}) }, target, id, actor);
   if (result.state === 'smoked') return { state: 'smoked' };
   if (result.state === 'published') return { state: 'pending' };
   if (['rejected', 'blocked', 'error'].includes(result.state)) return { state: 'empty' };
@@ -875,6 +967,12 @@ function resumeOpenAttempt(deps, ctx, attempt, token) {
 function blogCandidate(run, entry, snapshot, { reserve = false, consumed = new Set([...run.consumed, ...run.weekFingerprints]) } = {}) {
   const { checkTopicGroundability, buildSourcePack } = run.deps.modules;
   if (typeof entry?.title !== 'string' || !entry.title.trim() || typeof entry.key !== 'string' || !entry.key) return { skip: 'invalid-entry' };
+  if (!reserve) {
+    const checked = run.deps.modules.evaluateTopicEligibility(entry, { businesses: snapshot.businesses, publishedPosts: snapshot.posts,
+      services: snapshot.services, guides: snapshot.topics, consumedFingerprints: [...consumed], now: run.deps.now() });
+    return checked.ok ? { title: checked.editorialTitle, fingerprint: checked.fingerprint, topicKey: entry.key, pack: checked.pack, reserve: false, seasonal: checked.seasonal }
+      : { skip: checked.reason };
+  }
   const ground = checkTopicGroundability({ title: entry.title, kind: 'blog', businesses: snapshot.businesses, livePosts: snapshot.posts, services: snapshot.services, guides: snapshot.topics, consumedFingerprints: [...consumed] });
   if (!ground.ok) return { skip: ground.reason };
   if (!ground.fingerprint) return { skip: 'empty-fingerprint' };
@@ -891,7 +989,7 @@ function blogCandidate(run, entry, snapshot, { reserve = false, consumed = new S
 }
 
 function queueEntries(run, snapshot) {
-  if (run.request.topic) return [{ title: run.request.topic, key: `manual:${createHash('sha256').update(run.request.topic).digest('hex').slice(0, 32)}` }];
+  if (run.request.topic) return [{ kind: 'blog', title: run.request.topic, key: `manual:${createHash('sha256').update(run.request.topic).digest('hex').slice(0, 32)}` }];
   const entries = (Array.isArray(snapshot.queue?.topics) ? snapshot.queue.topics : []).filter((entry) => entry?.kind === 'blog');
   return run.deps.modules.rankQueuedTopics?.(entries) ?? entries;
 }
@@ -950,7 +1048,7 @@ function reserveEntries(run, snapshot, { retryKey = null } = {}) {
 }
 
 // Next distinct eligible intent, chosen BEFORE any generator spend.
-function eligibleInventory(run, snapshot) {
+export function eligibleInventory(run, snapshot) {
   const reserves = [];
   const used = new Set();
   for (const entry of reserveEntries(run, snapshot)) {
@@ -965,12 +1063,90 @@ function eligibleInventory(run, snapshot) {
   // bakery/salon guide cannot also fill a directory reserve slot on Sunday.
   const reserveFingerprints = new Set(reserves.map((candidate) => candidate.fingerprint));
   const normal = new Set();
-  for (const entry of queueEntries(run, snapshot).slice(0, 100)) {
+  const near = new Set(reserves.flatMap((candidate) => run.deps.modules.existingIntentKeys(candidate.title)));
+  const rejected = {};
+  const entries = queueEntries(run, snapshot);
+  let scanned = 0;
+  let seasonal = 0;
+  const limit = run.deps.modules.SUPPLY.maxRows;
+  for (const entry of entries.slice(0, limit)) {
+    scanned++;
     const candidate = blogCandidate(run, entry, snapshot);
-    if (!candidate.skip && !run.weekFingerprints.has(candidate.fingerprint) && !reserveFingerprints.has(candidate.fingerprint)) normal.add(candidate.fingerprint);
-    if (normal.size >= 6) break;
+    const keys = candidate.skip ? [] : run.deps.modules.existingIntentKeys(candidate.title);
+    const reason = candidate.skip || (reserveFingerprints.has(candidate.fingerprint) ? 'reserve intent' : normal.has(candidate.fingerprint) || keys.some((key) => near.has(key)) ? 'duplicate queue intent' : null);
+    if (reason) { rejected[reason] = (rejected[reason] ?? 0) + 1; continue; }
+    for (const key of keys) near.add(key);
+    // A limited calendar window can be used now, but never promises eight
+    // weeks of stock. Report it separately from evergreen normal capacity.
+    if (candidate.seasonal) { seasonal++; continue; }
+    normal.add(candidate.fingerprint);
+    if (normal.size >= run.deps.modules.SUPPLY.target) break;
   }
-  return { normal: normal.size, reserve: reserves.length };
+  return { ...run.deps.modules.topicSupplyHealth(normal.size, { complete: Array.isArray(snapshot.queue?.topics) && !snapshot.queue?.unavailable && (normal.size >= 16 || entries.length <= limit) }),
+    reserve: reserves.length, seasonal, scanned, rejected };
+}
+
+function writeInventoryState(file, value) {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const temporary = `${file}.tmp`;
+  const fd = fs.openSync(temporary, 'w', 0o600);
+  try { fs.writeSync(fd, `${JSON.stringify(value)}\n`); fs.fsyncSync(fd); }
+  finally { fs.closeSync(fd); }
+  fs.renameSync(temporary, file);
+}
+
+// Data only: Order 2 owns Slack delivery/receipts. One durable open incident
+// per target, retaining identity until observed recovery at the low-water line.
+export function recordTopicSupplyIncident(root, target, week, health, now = new Date()) {
+  if (!['staging', 'production', 'test'].includes(target)) throw new Error('invalid supply target');
+  const file = path.join(root, 'topic-supply', target, 'incident.json');
+  let previous = null;
+  try { previous = fs.existsSync(file) ? readBoundedJson(file, 32768) : null; }
+  catch (error) { if (health.complete) throw error; } // An unavailable receipt may replace unreadable evidence.
+  const at = new Date(now).toISOString();
+  if (health.complete && !health.low) {
+    if (previous?.state === 'open') writeInventoryState(file, { ...previous, state: 'recovered', recoveredAt: at });
+    return null;
+  }
+  const incident = { id: previous?.state === 'open' ? previous.id : `topic-supply:${target}:${randomUUID()}`,
+    target, job: 'topic-discovery', stage: 'supply', week, state: 'open',
+    code: health.complete ? 'TOPIC_SUPPLY_LOW' : 'TOPIC_SUPPLY_UNAVAILABLE',
+    openedAt: previous?.state === 'open' ? previous.openedAt : at, observedAt: at,
+    normal: health.complete ? health.normal : null, normalLabel: health.normalLabel, targetCount: 16, lowWater: 8,
+    shortfall: health.shortfall, rejected: health.rejected, owner: 'topic-discovery',
+    nextAction: health.complete ? 'Review rejected intents and add verified directory facts; retry bounded topic discovery.' : 'Restore a complete bounded queue census before claiming supply.' };
+  writeInventoryState(file, incident);
+  return incident;
+}
+
+function observeTopicSupply({ target, week, deps, measure }) {
+  let health, incident;
+  try {
+    health = measure();
+    incident = recordTopicSupplyIncident(deps.stateRoot, target, week, health, deps.now());
+  } catch (error) {
+    deps.log('topic-supply-census-unavailable', { week, reason: failureReason(error) });
+    health = { ...deps.modules.topicSupplyHealth(0, { complete: false }), normal: null,
+      reserve: null, seasonal: null, scanned: 0, rejected: { 'census unavailable': 1 } };
+    try { incident = recordTopicSupplyIncident(deps.stateRoot, target, week, health, deps.now()); }
+    catch (recordError) { deps.log('topic-supply-incident-unavailable', { week, reason: failureReason(recordError) }); }
+  }
+  if (incident) deps.log('topic-supply-incident', incident);
+  deps.onTopicSupplyIncident?.(incident ?? null);
+  return health;
+}
+
+export function inspectTopicSupply({ target, deps }) {
+  const week = deps.modules.weekStartUtc(deps.now());
+  const health = observeTopicSupply({ target, week, deps, measure: () => {
+    const call = cadenceCaller(deps, target, week);
+    const run = { deps, request: {}, consumed: new Set(call('consumed')),
+      weekFingerprints: new Set(call('status').attempts.filter((attempt) => attempt.lane === 'content').map((attempt) => attempt.intent_fingerprint)),
+      reservedCategories: new Set(call('reserve-budget').categories) };
+    return eligibleInventory(run, deps.exportSnapshot());
+  } });
+  deps.log('topic-supply-health', { week, ...health });
+  return health;
 }
 
 function nextCandidate(run, snapshot, { normal, reserve }) {
@@ -1278,20 +1454,20 @@ export function runWeeklyBlog({ target, slot, request = {}, deps }) {
     const resumed = continueEvidence(run, evidence, false);
     if (['pending','held','uncounted','deferred'].includes(resumed.state)) throw new Error('evidence publication pending');
   }
-  // Inventory is eligibility, not queue length. Discover once per ISO week
-  // when either floor is short; export again only after the trusted discovery
+  // Weekly discovery tops up toward sixteen. Extra source calls require low
+  // water, so an evidence ceiling between eight and sixteen adds no spend.
+  // Export again only after the trusted discovery
   // submission has passed its own gate/smoke. Empty discovery remains a deficit.
   if (!request.topic) {
-    const before = eligibleInventory(run, deps.exportSnapshot());
-    const low = before.normal < 6 || before.reserve < 2;
-    deps.log('cadence-inventory', { week, ...before, low });
-    if (low && typeof deps.replenish === 'function') {
-      try { deps.replenish(week); }
-      catch (error) { deps.log('cadence-inventory-replenish-failed', { week, reason: failureReason(error) }); }
+    const before = observeTopicSupply({ target, week, deps, measure: () => eligibleInventory(run, deps.exportSnapshot()) });
+    deps.log('cadence-inventory', { week, ...before });
+    if (before.complete && before.low && typeof deps.replenish === 'function') {
+      try { deps.replenish(week, { snapshot: deps.exportSnapshot(), consumed: [...new Set([...consumed, ...run.weekFingerprints])] }); }
+      catch (error) { deps.log('cadence-inventory-replenish-failed', { week, reason: failureReason(error), ...error?.cliFailure }); }
       // Discovery may have written a queue file without passing its trusted
       // gate. Export restores the DB snapshot before any blog generator spend.
-      const after = eligibleInventory(run, deps.exportSnapshot());
-      deps.log('cadence-inventory-recheck', { week, ...after, low: after.normal < 6 || after.reserve < 2 });
+      const after = observeTopicSupply({ target, week, deps, measure: () => eligibleInventory(run, deps.exportSnapshot()) });
+      deps.log('cadence-inventory-recheck', { week, ...after });
     }
   }
   if (count.contentCount >= CADENCE.contentGoal) return { cadenceMet: true, noChanges: true, contentCount: count.contentCount };
@@ -1752,6 +1928,8 @@ async function trustedModules(root) {
   return {
     rankQueuedTopics: (entries) => [...entries].sort((a, b) => (Number(queue.growthHints(b).score) || 0) - (Number(queue.growthHints(a).score) || 0)),
     weekStartUtc: cadence.weekStartUtc, checkTopicGroundability: (input) => queue.checkTopicGroundability({ ...input, redirects }), reserveGuideEligibility: queue.reserveGuideEligibility,
+    evaluateTopicEligibility: (entry, input) => queue.evaluateTopicEligibility(entry, { ...input, redirects }),
+    existingIntentKeys: queue.existingIntentKeys, SUPPLY: queue.SUPPLY, topicSupplyHealth: queue.topicSupplyHealth,
     buildSourcePack: pack.buildSourcePack, verifySourcePack: pack.verifySourcePack, canonicalJson: pack.canonicalJson, checkDraftAgainstPack: pack.checkDraftAgainstPack,
     roundupPackDigest: evidence.roundupPackDigest, isoWeekOf: roundup.isoWeekOf, roundupSlug: roundup.roundupSlug,
     roundupPublication: roundupMode.ROUNDUP_PUBLICATION, roundupCoverageErrors: validate.roundupCoverageErrors,
@@ -1762,32 +1940,80 @@ function exportSnapshot(target, log) {
   cli(['export', '--root', '.', '--target', target]);
   logLine(log, 'export');
   const data = (name) => readJson(path.join(repo, 'data', name));
+  let queue;
+  try { queue = readBoundedJson(path.join(repo, 'data/topic-queue.json'), 8 * 1024 * 1024); }
+  catch { queue = { topics: [], unavailable: true }; logLine(log, 'topic-supply-census-unavailable', { reason: 'unreadable-or-oversized-queue' }); }
   return {
     businesses: data('businesses.json'), posts: data('posts.json'), services: data('services.json'), topics: data('topics.json'),
-    queue: data('topic-queue.json'), snapshotId: readJson(path.join(repo, '.content-export', 'manifest.json')).snapshot_id,
+    queue, snapshotId: readJson(path.join(repo, '.content-export', 'manifest.json')).snapshot_id,
   };
 }
 
-// The runner is single-instance under global.lock, but an empty/failed source
-// produces no submission to find by idempotency key. Persist the *attempt* before
-// discovery so a restart cannot spend the same weekly source call repeatedly.
-export function claimWeeklyInventoryDiscovery(root, target, week) {
-  if (!['staging', 'production'].includes(target) || !/^\d{4}-\d{2}-\d{2}$/.test(week)) throw new Error('invalid inventory claim');
-  const dir = path.join(root, 'inventory-discovery', target);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const marker = path.join(dir, `${week}.json`);
-  let fd;
-  try { fd = fs.openSync(marker, 'wx', 0o600); }
-  catch (error) {
-    if (error.code === 'EEXIST') return false;
-    throw error;
-  }
-  try { fs.writeSync(fd, JSON.stringify({ target, week, attempted: true }) + '\n'); fs.fsyncSync(fd); }
-  finally { fs.closeSync(fd); }
-  return true;
+export function topicSupplyInputIdentity({ snapshot, consumed = [] }) {
+  const ordered = (value) => Array.isArray(value) ? value.map(ordered) : value && typeof value === 'object'
+    ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, ordered(value[key])])) : value;
+  const records = (values) => [...(values ?? [])].sort((a, b) => String(a.key ?? a.slug).localeCompare(String(b.key ?? b.slug)));
+  return createHash('sha256').update(JSON.stringify(ordered({ queue: records(snapshot.queue?.topics), businesses: records(snapshot.businesses),
+    posts: records(snapshot.posts), services: records(snapshot.services), topics: records(snapshot.topics), consumed: [...consumed].sort() }))).digest('hex');
 }
 
-async function cadenceDeps(job, target, slot, log) {
+// Single runner/global.lock; the outcome, not a pre-attempt weekly marker,
+// suppresses repeat input. Three attempts per input and six per week bound cost.
+export function claimWeeklyInventoryDiscovery(root, target, week, input = 'legacy') {
+  if (!['staging', 'production'].includes(target) || !/^\d{4}-\d{2}-\d{2}$/.test(week)) throw new Error('invalid inventory claim');
+  if (!/^(?:legacy|[a-f0-9]{64})$/.test(input)) throw new Error('invalid inventory input');
+  const dir = path.join(root, 'inventory-discovery', target);
+  const marker = path.join(dir, `${week}-outcomes.json`);
+  const state = fs.existsSync(marker) ? readBoundedJson(marker, 32768) : { target, week, attempts: [] };
+  const same = state.attempts.filter((attempt) => attempt.input === input);
+  const previous = same.at(-1);
+  if (['running', 'pending'].includes(previous?.outcome)) return { marker, ...previous, resume: true };
+  if (['success', 'empty'].includes(previous?.outcome) || same.length >= 3 || state.attempts.length >= 6) return null;
+  const attempt = { input, number: state.attempts.length + 1, slot: `${week.replaceAll('-', '')}-inventory-${input.slice(0, 12)}-${state.attempts.length + 1}`, outcome: 'running' };
+  state.attempts.push(attempt);
+  writeInventoryState(marker, state);
+  return { marker, ...attempt, resume: false };
+}
+
+function finishInventoryDiscovery(claim, outcome) {
+  const state = readBoundedJson(claim.marker, 32768);
+  const attempt = state.attempts.find((item) => item.number === claim.number && item.input === claim.input);
+  if (!attempt) throw new Error('inventory outcome missing claim');
+  attempt.outcome = outcome;
+  writeInventoryState(claim.marker, state);
+}
+
+export function runInventoryRefill({ root, target, week, input, lookup: find, discover, submit }) {
+  const claim = claimWeeklyInventoryDiscovery(root, target, week, input);
+  if (!claim) return { noChanges: true, reason: 'inventory-input-complete-or-budget-spent' };
+  let phase = 'lookup';
+  try {
+    const prior = find(claim.slot);
+    if (prior) { finishInventoryDiscovery(claim, 'success'); return prior; }
+    if (claim.resume) {
+      // Crash with no durable submission: record failure, then allow a bounded
+      // fresh bounded attempt instead of suppressing the week.
+      finishInventoryDiscovery(claim, 'failed');
+      return runInventoryRefill({ root, target, week, input, lookup: find, discover, submit });
+    }
+    phase = 'discovery';
+    discover();
+    phase = 'submission';
+    const result = submit(claim.slot);
+    if (!result?.success) throw new Error('inventory publication not verified');
+    finishInventoryDiscovery(claim, result.id == null ? 'empty' : 'success');
+    return result;
+  } catch (error) {
+    // Uncertain publication resumes its existing idempotency key; it must not
+    // create a fresh submission while deploy/smoke/model availability is pending.
+    const terminal = error?.message === 'gate blocked or rejected' || ['cli-validation', 'cli-conflict'].includes(error?.cliFailure?.reason);
+    finishInventoryDiscovery(claim, phase === 'discovery' || terminal ? 'failed' : 'pending');
+    throw error;
+  }
+}
+
+async function cadenceDeps(job, target, slot, log, notifications = null) {
+  const onFallbackJudge = notifications ? (model) => { notifications.fallbackJudge ??= model; } : null;
   return {
     repo, stateRoot, modules: await trustedModules(repo), now: () => new Date(), alertsEnabled: Boolean(process.env.SLACK_WEBHOOK_URL),
     cadenceStartWeek: process.env.CADENCE_START_ISO_WEEK,
@@ -1796,15 +2022,14 @@ async function cadenceDeps(job, target, slot, log) {
     exportSnapshot: () => exportSnapshot(target, log),
     generate: (title) => generator('weekly-blog', slot, { title }, false, log),
     source: (script, args) => source(script, args, job, log),
-    replenish: (week) => {
-      const refillSlot = `${week.replaceAll('-', '')}-inventory`;
-      const prior = lookup('topic-discovery', target, refillSlot, log);
-      if (prior) return prior;
-      if (!claimWeeklyInventoryDiscovery(stateRoot, target, week)) return { noChanges: true, reason: 'weekly-discovery-already-attempted' };
-      source('scripts/automation/topic-queue.mjs', ['discover'], 'topic-discovery', log);
-      return submitAndGate('topic-discovery', target, refillSlot, log);
-    },
-    discoverEvidence: (evidence, category, allowSource) => discoverEvidence(evidence, category, target, log, allowSource),
+    onTopicSupplyIncident: (incident) => { if (notifications) notifications.topicSupplyIncident = incident; },
+    ...(onFallbackJudge ? { onFallbackJudge } : {}),
+    replenish: (week, censusInput) => runInventoryRefill({ root: stateRoot, target, week, input: topicSupplyInputIdentity(censusInput),
+      lookup: (refillSlot) => lookup('topic-discovery', target, refillSlot, log, notifications),
+      discover: () => source('scripts/automation/topic-queue.mjs', ['discover'], 'topic-discovery', log),
+      submit: (refillSlot) => submitAndGate('topic-discovery', target, refillSlot, log, [], null, notifications),
+    }),
+    discoverEvidence: (evidence, category, allowSource) => discoverEvidence(evidence, category, target, log, allowSource, notifications),
     evidenceLive: (submissionId) => liveBusinessSlugs(submissionId, target),
   };
 }
@@ -1912,7 +2137,7 @@ async function runRefresh(target, slot, request, log, notifications) {
 
 async function runJob(job, target, slot, request, log, notifications = {}) {
   if (job === 'weekly-blog' || job === 'weekly-roundup' || job === 'october-blog-backfill') {
-    cli(['cadence', 'preflight', '--target', target]);
+    await runCadencePreflight(target, { log: (event, detail) => logLine(log, event, detail) });
     logLine(log, 'cadence-schema-ready');
   }
   if (job === 'weekly-growth-report') {
@@ -1930,14 +2155,14 @@ async function runJob(job, target, slot, request, log, notifications = {}) {
     if (resumed.code === 3) throw new Error('publish or propagation pending');
     return { id: null };
   }
-  if (job === 'weekly-roundup') return runWeeklyRoundup({ target, slot, request, deps: await cadenceDeps(job, target, slot, log) });
+  if (job === 'weekly-roundup') return runWeeklyRoundup({ target, slot, request, deps: await cadenceDeps(job, target, slot, log, notifications) });
   if (job === 'october-blog-backfill') {
-    const deps = await cadenceDeps('weekly-blog', target, slot, log);
+    const deps = await cadenceDeps('weekly-blog', target, slot, log, notifications);
     deps.onBackfillExhausted = (label) => (notifications.backfillExhausted ??= []).push(label);
     return runOctoberBackfill({ target, slot, request, deps });
   }
   if (job === 'weekly-blog') {
-    if (!request.dryRun) return runWeeklyBlog({ target, slot, request, deps: await cadenceDeps(job, target, slot, log) });
+    if (!request.dryRun) return runWeeklyBlog({ target, slot, request, deps: await cadenceDeps(job, target, slot, log, notifications) });
     cli(['export', '--root', '.', '--target', target]);
     logLine(log, 'export');
     const changed = generator(job, slot, request.topic ? { title: request.topic } : null, true, log, notifications);
@@ -1951,17 +2176,20 @@ async function runJob(job, target, slot, request, log, notifications = {}) {
     } catch { logLine(log, 'growth-ledger-failed', { reason: 'measurement unavailable; discovery continues' }); }
   }
   if (job === 'seo-improvements') return runRefresh(target, slot, request, log, notifications);
-  const previous = job === 'news' && request.dryRun ? null : lookup(job, target, slot, log);
-  if (previous) return previous;
+  const previous = job === 'news' && request.dryRun ? null : lookup(job, target, slot, log, notifications);
+  if (previous) return job === 'topic-discovery'
+    ? { ...previous, topicSupply: inspectTopicSupply({ target, deps: await cadenceDeps(job, target, slot, log, notifications) }) } : previous;
   cli(['export', '--root', '.', '--target', target]);
   logLine(log, 'export');
   if (job === 'topic-discovery') {
+    inspectTopicSupply({ target, deps: await cadenceDeps(job, target, slot, log, notifications) });
     source('scripts/automation/topic-queue.mjs', ['discover'], job, log);
-    return submitAndGate(job, target, slot, log);
+    const result = submitAndGate(job, target, slot, log, [], null, notifications);
+    return { ...result, topicSupply: inspectTopicSupply({ target, deps: await cadenceDeps(job, target, slot, log, notifications) }) };
   }
   if (job === 'discover-businesses') {
     source('scripts/discover-businesses.mjs', ['--max=15'], job, log);
-    const result = submitAndGate(job, target, slot, log);
+    const result = submitAndGate(job, target, slot, log, [], null, notifications);
     cli(['stats', '--alert', '--target', target]);
     return result;
   }
@@ -1971,7 +2199,7 @@ async function runJob(job, target, slot, request, log, notifications = {}) {
     if (!request.dryRun) {
       const pending = parseJson(cli(['list', '--submissions', '--kind', 'news', '--state', 'open,gating', '--target', target]).stdout);
       if (pending.length) {
-        for (const item of pending) gate(item.id, target, `runner:news#${slot}`, log);
+        for (const item of pending) gate(item.id, target, `runner:news#${slot}`, log, notifications);
         return { resumed: pending.length };
       }
       // Query only incomplete propagation, not every historical published row.
@@ -2012,7 +2240,7 @@ async function runJob(job, target, slot, request, log, notifications = {}) {
         fs.copyFileSync(path.join(repo, 'data', 'posts.json'), postsPath);
       } else throw new Error('news post artifact missing; manual recovery required');
     }
-    return submitAndGate(job, target, slot, log, ['--news-out', publish]);
+    return submitAndGate(job, target, slot, log, ['--news-out', publish], null, notifications);
   }
   throw new Error('unknown job');
 }
@@ -2052,7 +2280,7 @@ export async function main(argv = process.argv.slice(2)) {
     const requestPath = path.join(stateRoot, 'requests', `${slot}.json`);
     const request = fs.existsSync(requestPath) ? readJson(requestPath) : {};
     const sha = checkout(target, log);
-    const result = await runJob(job, target, slot, request, log, notifications);
+    const result = await cliFailureLog.run(log, () => runJob(job, target, slot, request, log, notifications));
     if (job === 'weekly-roundup' && ['roundup-publication-disabled', 'roundup-hold'].includes(result?.reason)) {
       const alerted = await alertFailure({ webhook: process.env.SLACK_WEBHOOK_URL, job, target, slot, holdCensus: result.census, holdWeek: result.week });
       logLine(log, alerted ? 'roundup-hold-alerted' : 'roundup-hold-alert-skipped', { census: result.census });
@@ -2061,7 +2289,7 @@ export async function main(argv = process.argv.slice(2)) {
   } catch (error) {
     const reason = failureReason(error);
     const stuckSubmissionId = Number.isSafeInteger(error?.stuckSubmissionId) && error.stuckSubmissionId > 0 ? error.stuckSubmissionId : null;
-    logLine(log, 'failure', { error: reason, ...(stuckSubmissionId ? { submissionId: stuckSubmissionId } : {}), ...(error?.cliFailure ? { action: error.cliFailure.action, exit: error.cliFailure.exit, ...(error.cliFailure.message ? { message: error.cliFailure.message } : {}) } : {}) });
+    logLine(log, 'failure', { error: reason, ...(stuckSubmissionId ? { submissionId: stuckSubmissionId } : {}), ...error?.cliFailure });
     const alerted = await alertFailure({ webhook: process.env.SLACK_WEBHOOK_URL, job, target, slot, reason, codeSuggestion: reason === 'SEO code suggestion; human PR required', stuckSubmissionId });
     if (!alerted) logLine(log, 'alert-failed');
     throw new Error(`runner failed: ${job}/${target}/${slot}`);
@@ -2073,6 +2301,12 @@ export async function main(argv = process.argv.slice(2)) {
     if (notifications.codeSuggestion) {
       const alerted = await alertFailure({ webhook: process.env.SLACK_WEBHOOK_URL, job, target, slot, codeSuggestion: true });
       logLine(log, alerted ? 'seo-code-suggestion-notified' : 'seo-code-suggestion-alert-failed');
+    }
+    if (notifications.fallbackJudge) {
+      // D4: a fallback-approved publish is reported through the same webhook
+      // path as the runner's other alerts; it never blocks the publication.
+      const alerted = await alertFailure({ webhook: process.env.SLACK_WEBHOOK_URL, job, target, slot, fallbackJudge: notifications.fallbackJudge });
+      logLine(log, alerted ? 'fallback-judge-notified' : 'fallback-judge-alert-failed', { model: notifications.fallbackJudge });
     }
   }
 }

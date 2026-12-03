@@ -8,9 +8,11 @@ import { registerHooks } from 'node:module';
 process.env.OPENROUTER_API_KEY ||= 'fixture-openrouter-key';
 
 const FAKE_URL = new URL('./fake-agent-sdk.mjs', import.meta.url).href;
+const FAKE_MODELS_URL = new URL('./fake-openrouter-models.mjs', import.meta.url).href;
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === '@anthropic-ai/claude-agent-sdk') return { url: FAKE_URL, shortCircuit: true };
+    if (specifier.endsWith('openrouter-models.mjs')) return { url: FAKE_MODELS_URL, shortCircuit: true };
     return nextResolve(specifier, context);
   },
 });

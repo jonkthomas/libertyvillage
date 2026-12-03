@@ -41,7 +41,7 @@ VALIDATION_CODES = frozenset({
     'invalid-pack-header', 'invalid-fingerprint', 'invalid-check-time', 'future-generated-at',
     'invalid-max-age', 'stale-generated-at', 'missing-businesses', 'invalid-source-count',
     'invalid-source-inventory', 'invalid-source', 'invalid-claims', 'invalid-premise-claims',
-    'stale-internal-inventory', 'invalid-image-inventory', 'unsupported-premise',
+    'stale-internal-inventory', 'invalid-image-inventory', 'unsupported-premise', 'unsupported-directory-facet',
     'reserve-fact-floor', 'source-pack-size-limit', 'source-pack-sidecar-changed', 'missing-draft', 'storage',
     'draft-must-use-real-publish-date', 'no-attributed-business', 'business-outside-pack',
     'draft-changed-topic', 'draft-dropped-premise', 'invalid-relatedPosts',

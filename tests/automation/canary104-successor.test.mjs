@@ -5,7 +5,7 @@
 // checks pinned to retired infrastructure:
 // - the historical wiring check that read the retired autonomous-coordinator.yml;
 // - two verdict-ladder checks whose fixtures pin the retired claude-opus-5 gate
-//   model (the live gate moved to OpenRouter, moonshotai/kimi-k2-thinking, 2026-11-15).
+//   model (the live gate moved to OpenRouter, moonshotai/kimi-k3.1-pro, 2026-12-02).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

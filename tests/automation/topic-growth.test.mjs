@@ -4,7 +4,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { candidatesFromGsc, rankTopicCandidates, localEvidenceHints, growthHints, appendDiscoveredTopics, discoverTopics, gscEditorialTitle, gscServedPage, checkTopicGroundability } from '../../scripts/automation/topic-queue.mjs';
+import { candidatesFromGsc, rankTopicCandidates, localEvidenceHints, growthHints, appendDiscoveredTopics as admitTopics, discoverTopics, gscEditorialTitle, gscServedPage, checkTopicGroundability } from '../../scripts/automation/topic-queue.mjs';
+import { testDb } from '../content/helpers/db.mjs';
+const directory = JSON.parse(fs.readFileSync(new URL('../../data/businesses.json', import.meta.url)));
+const appendDiscoveredTopics = (queue, discoveries, options = {}) => admitTopics(queue, discoveries, { businesses: directory, ...options });
 const current = [
   { keys: ['https://libertyvillage.co/directory', 'liberty village coffee'], clicks: 10, impressions: 1000, position: 22 },
   { keys: ['https://libertyvillage.co/blog/gyms', 'liberty village gyms'], clicks: 70, impressions: 900, position: 2 },
@@ -135,7 +138,9 @@ test('primary-intent guard prefers the category URL and preserves distinct areas
   assert.equal(distinct.added.length, 2, 'retain meaningful service qualifiers and other business types');
 });
 
-test('discovery CLI reads live category inventory before persisting a new dentist topic', (t) => {
+test('discovery CLI reads live category inventory before persisting a new dentist topic', { skip: !process.env.CONTENT_TEST_DATABASE_URL }, async (t) => {
+  const handle = await testDb();
+  t.after(() => handle.close());
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lv-primary-intent-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.writeFileSync(path.join(root, 'posts.json'), '[]');
@@ -150,6 +155,7 @@ test('discovery CLI reads live category inventory before persisting a new dentis
     await import(${JSON.stringify(moduleUrl)});`;
   const env = { ...process.env, TOPIC_QUEUE_PATH: path.join(root, 'topic-queue.json'), SERPAPI_API_KEY: 'fixture-only' };
   for (const key of ['GOOGLE_APPLICATION_CREDENTIALS', 'CONTENT_DATABASE_URL', 'CONTENT_DATABASE_URL_UNPOOLED', 'POSTHOG_PERSONAL_API_KEY_LIBERTYVILLAGE', 'GITHUB_OUTPUT']) delete env[key];
+  env.CONTENT_DATABASE_URL = handle.url;
   const result = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
     env, encoding: 'utf8',
   });
@@ -229,11 +235,13 @@ test('PostHog query executes and resulting candidate carries local hooks; error 
   globalThis.fetch = async (url, options) => { request = JSON.parse(options.body); return { ok: true, json: async () => ({ results: [['/guide/restaurants', 20]] }) }; };
   const found = await discoverTopics({ now: new Date('2026-10-26T10:00:00Z'), weights: [] });
   assert.match(request.query.query, /SELECT properties.landing_path/);
-  assert.equal(found.length, 1); assert.equal(found[0].kind, 'seo');
-  assert.ok(growthHints(found[0]).localEvidence.length > 0);
+  const seo = found.filter((entry) => entry.kind === 'seo');
+  assert.equal(seo.length, 1);
+  assert.ok(growthHints(seo[0]).localEvidence.length > 0);
+  assert.ok(found.filter((entry) => entry.kind === 'blog').every((entry) => entry.source === 'verified-directory-fallback'));
   const warnings = t.mock.method(console, 'warn', () => {});
   globalThis.fetch = async () => { throw Error('private-test-token https://secret-host'); };
-  assert.deepEqual(await discoverTopics({ weights: [] }), []);
-  assert.equal(warnings.mock.callCount(), 1);
-  assert.doesNotMatch(warnings.mock.calls[0].arguments[0], /private-test-token|secret-host/);
+  assert.deepEqual(await discoverTopics({ weights: [], businesses: [] }), []);
+  assert.equal(warnings.mock.callCount(), 2);
+  for (const call of warnings.mock.calls) assert.doesNotMatch(call.arguments[0], /private-test-token|secret-host/);
 });
