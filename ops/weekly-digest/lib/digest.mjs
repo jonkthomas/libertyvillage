@@ -7,6 +7,7 @@ import { explain, normalizeCode, jobName, siteName } from './plain-english.mjs';
 import { rejectionEvent, precheckCandidates } from './precheck-candidates.mjs';
 import { fixerSlackLine } from './fixer-section.mjs';
 import { refreshRow, refreshedThisWeek } from './refreshed.mjs';
+import { SAFE_CODES } from './incidents.mjs';
 
 export const TORONTO_TZ = 'America/Toronto';
 
@@ -26,6 +27,30 @@ export function trailingWindow(now, days = 7) {
   const to = new Date(now);
   const from = new Date(to.getTime() - days * 86_400_000);
   return { from: from.toISOString(), to: to.toISOString() };
+}
+
+/** Publication quotas use complete UTC ISO weeks, regardless of Toronto DST. */
+export function lastCompletedIsoWeek(now) {
+  const monday = new Date(now);
+  monday.setUTCHours(0, 0, 0, 0);
+  monday.setUTCDate(monday.getUTCDate() - (monday.getUTCDay() + 6) % 7 - 7);
+  const thursday = new Date(monday.getTime() + 3 * 86_400_000);
+  const year = thursday.getUTCFullYear();
+  const jan4 = new Date(Date.UTC(year, 0, 4));
+  const firstThursday = Date.UTC(year, 0, 4 + 3 - (jan4.getUTCDay() + 6) % 7);
+  const week = 1 + Math.round((thursday.getTime() - firstThursday) / 604800000);
+  return { weekStart: monday.toISOString().slice(0, 10), year, week, isoWeek: `${year}-W${String(week).padStart(2, '0')}` };
+}
+
+export function outputScoreboard(model) {
+  const week = lastCompletedIsoWeek(model.generatedAt ?? model.window.to);
+  const output = model.output;
+  const known = output?.observer === 'available' && output.target === 'production' && output.weekStart === week.weekStart
+    && Array.isArray(output.content) && Array.isArray(output.news)
+    && Number.isInteger(output.contentCount) && output.contentCount === output.content.length
+    && Number.isInteger(output.newsCount) && output.newsCount === output.news.length;
+  return { ...week, known, contentCount: known ? output.contentCount : null, newsCount: known ? output.newsCount : null,
+    line: `ISO week ${week.week}: blog ${known ? output.contentCount : 'unknown'}/2, news ${known ? output.newsCount : 'unknown'}` };
 }
 
 /** The two complete Mon–Sun weeks ending with the last finished Sunday before `now`. */
@@ -86,6 +111,9 @@ export function parseRun(fileName, text) {
     } else if (ev.event === 'code-pinned' && typeof ev.sha === 'string') {
       run.sha = ev.sha.slice(0, 8);
     } else if (ev.event === 'success') {
+      // A held edition still completed a sweep. Preserve the sticky outcome,
+      // but terminal liveness must not look like a process stuck at start.
+      if (typeof ev.at === 'string') run.endedAt = ev.at;
       // Sticky outcomes: a failure or hold earlier in the log is the truthful
       // final state (the runner emits roundup-hold-alerted before success).
       if (!run.outcome) {
@@ -118,6 +146,25 @@ export function parseRun(fileName, text) {
           run.error = extra[0] ?? null;
         }
       }
+    } else if (ev.event === 'terminal-receipt') {
+      if (ev.stage === 'terminal' && ev.target === run.target && ev.job === run.job && ev.slot === run.slot
+        && ['success','failure'].includes(ev.status) && typeof ev.at === 'string' && Number.isFinite(Date.parse(ev.at))) {
+        run.terminalReceipt = {target:ev.target,job:ev.job,slot:ev.slot,stage:'terminal',status:ev.status,at:ev.at};
+        run.endedAt = ev.at;
+        if (ev.status === 'failure' || !run.outcome) run.outcome = ev.status;
+      }
+    } else if (ev.event === 'incident-receipt') {
+      const label = (value) => typeof value === 'string' && /^[A-Za-z0-9_.:+-]{1,160}$/.test(value);
+      if ([ev.target, ev.job, ev.slot, ev.stage].every(label) && ['sent', 'unsent', 'unknown', 'sending'].includes(ev.status)
+        && typeof ev.at === 'string' && Number.isFinite(Date.parse(ev.at))) {
+        (run.incidentReceipts ??= []).push({ version: 1, target: ev.target, job: ev.job, slot: ev.slot,
+          stage: ev.stage, at: ev.at, status: ev.status, code: SAFE_CODES.has(ev.code) ? ev.code : 'technical-failure' });
+      }
+    } else if (ev.event === 'news-decision') {
+      const code = (value) => typeof value === 'string' && /^[a-z0-9_-]{1,64}$/i.test(value) ? value : null;
+      run.newsDecision = { status: code(ev.status), published: ev.published === 1 ? 1 : 0,
+        errorCode: code(ev.errorCode), finalGateCode: code(ev.finalGateCode) };
+      if (ev.status === 'no_eligible_candidate' && !ev.errorCode) run.reason = 'no eligible candidate';
     } else if (ev.event === 'refresh-evaluation') {
       (run.refreshEvaluations ??= []).push({ at: ev.at, target: run.target,
         snapshotId: ev.snapshotId, slug: ev.slug, verdict: ev.verdict, reasonCode: ev.reasonCode, rollbackState: ev.rollbackState });
@@ -242,11 +289,12 @@ export function decodeEntities(s) {
 
 // ── Model ────────────────────────────────────────────────────────────────────
 
-export function buildModel({ generatedAt, window, runs, posted, titles = {}, queue, gsc, actions = [], fixer = null, notes = [], links = {} }) {
+export function buildModel({ generatedAt, window, runs, posted, titles = {}, queue, gsc, actions = [], fixer = null, notes = [], links = {}, output = null }) {
   const runsView = summarizeRuns(runs ?? []);
   return {
     generatedAt,
     window,
+    output,
     runs: { summary: runsView.summary, byJob: runsView.byJob, list: runs ?? [] },
     failures: failureRows(runs ?? [], window.to),
     posted: { items: (posted ?? []).map((p) => ({ ...p, title: titles[p.url] ? decodeEntities(titles[p.url]) : null })) },
@@ -259,6 +307,8 @@ export function buildModel({ generatedAt, window, runs, posted, titles = {}, que
     refreshes: refreshedThisWeek(runs ?? []),
     refreshEvaluations: (runs ?? []).flatMap((run) => run.refreshEvaluations ?? []),
     precheckCandidates: precheckCandidates(runs ?? []),
+    newsNoPost: (runs ?? []).filter((r) => r.target === 'production' && r.job === 'news' && r.outcome === 'success'
+      && r.newsDecision?.status === 'no_eligible_candidate' && !r.newsDecision.errorCode).length,
   };
 }
 
@@ -382,12 +432,16 @@ const lowerFirst = (s) => s.charAt(0).toLowerCase() + s.slice(1);
  * problems grouped by cause, next week, what's working, and what needs John.
  */
 export function execSummary(model) {
-  const items = model.posted?.items ?? [];
-  const live = items.length;
+  const scoreboard = outputScoreboard(model);
+  const items = scoreboard.known ? [
+    ...model.output.content.map((p) => ({ ...p, section: 'blog' })),
+    ...model.output.news.map((p) => ({ ...p, section: 'news' })),
+  ] : [];
+  const live = scoreboard.contentCount;
   const plan = WEEKLY_POST_PLAN;
   // A week that ended on plan settles its earlier "behind plan" progress
   // checks: one quiet line, not issues.
-  const onPlan = live >= plan;
+  const onPlan = live != null && live >= plan;
   const progressCheck = (f) => onPlan && normalizeCode(f.reason) === 'cadence content deficit';
   const checks = (model.failures ?? []).filter(progressCheck).length;
   const progressNote = checks
@@ -403,9 +457,6 @@ export function execSummary(model) {
   const [prev, cur] = weeks.length >= 2 ? weeks.slice(-2) : [null, weeks.at(-1) ?? null];
   const gscRange = cur?.start && cur?.end ? dateRange(`${cur.start}T12:00:00Z`, `${cur.end}T12:00:00Z`) : null;
 
-  const postsSentence = live >= plan ? `${live} of ${plan} planned posts went live.`
-    : live === 0 ? `No posts went live this week (plan: ${plan}).`
-      : `${live} of ${plan} planned posts went live, ${plan - live} short.`;
   // Count live-site issues (causes), each resolved or still open, not raw failed runs.
   const open = groups.filter((g) => g.open > 0);
   const cats = [
@@ -430,8 +481,8 @@ export function execSummary(model) {
   };
   const pos = round(cur?.position, 1), posPrev = round(prev?.position, 1);
   const kpis = [
-    { label: 'Posts live vs plan', display: `${live} of ${plan}`, previous: null, delta: null, unit: null, better: live >= plan ? true : false,
-      note: live >= plan ? 'on plan' : `${plan - live} short` },
+    { label: 'Blogs live vs plan', display: `${live ?? 'unknown'} of ${plan}`, previous: null, delta: null, unit: null, better: live == null ? null : live >= plan,
+      note: live == null ? 'publication evidence unavailable' : live >= plan ? 'on plan' : `${plan - live} short` },
     kpi(`Search clicks${gscRange ? ` (${gscRange})` : ''}`, cur?.clicks ?? null, prev?.clicks ?? null),
     kpi('Search impressions', cur?.impressions ?? null, prev?.impressions ?? null),
     kpi('Average position', pos, posPrev, { delta: pos != null && posPrev != null ? round(pos - posPrev, 1) : null, unit: '', lowerIsBetter: true, flat: 0.3, note: 'lower is better' }),
@@ -440,11 +491,12 @@ export function execSummary(model) {
   return {
     week: dateRange(model.window.from, model.window.to, { year: true }),
     weekShort: dateRange(model.window.from, model.window.to),
+    scoreboard: scoreboard.line,
     gscRange,
-    headline: `${postsSentence} ${searchSentence(model.gsc)}`,
+    headline: `${scoreboard.line}. ${searchSentence(model.gsc)}`,
     problems, progressNote, ask,
     kpis, groups, testGroups, needsYou,
-    shipped: items.map((p) => ({ title: p.title ?? String(p.url ?? '').replace(/^https?:\/\/[^/]+/, ''), url: p.url, date: p.lastmod, section: p.section })),
+    shipped: items.map((p) => ({ title: p.title ?? String(p.url ?? '').replace(/^https?:\/\/[^/]+/, ''), url: p.url, date: p.smokePassedAt, section: p.section })),
     next: nextWeekPlan(model.queue?.timers, model.window.to),
     working: {
       pages: (model.gsc?.topPages ?? []).slice(0, 5),
@@ -470,13 +522,15 @@ export function slackMessage(model) {
   const x = execSummary(model);
   const day = (d) => (/^\d{4}-\d{2}-\d{2}$/.test(d ?? '') ? shortDay(`${d}T12:00:00Z`) : d ? shortDay(d) : '');
   const shipped = x.shipped.length
-    ? `Published: ${x.shipped.map((p) => `"${p.title}"${p.date ? ` (${day(p.date)})` : ''}`).join('; ')}.`
-    : 'Published: nothing this week.';
+    ? `Published: ${x.shipped.map((p) => `${p.url}${p.date ? ` (${day(p.date)})` : ''}`).join('; ')}.`
+    : outputScoreboard(model).known ? 'Published: nothing this ISO week.' : 'Published: unavailable; publication evidence could not be verified.';
   const lines = [
+    x.scoreboard,
     searchClicksLead(model.gsc),
     `Liberty Village content report, week of ${x.weekShort}`,
     x.headline,
     shipped,
+    Number.isInteger(model.newsNoPost) && model.newsNoPost > 0 ? `Daily news: ${model.newsNoPost} healthy checks found no evidence-qualified story.` : '',
     'What we did → what it moved',
     ...(model.actions?.length ? actionMovementLines(model.actions) : ['No measured actions yet; outcomes appear after 2 and 4 weeks.']),
     `Problems: ${x.problems}${x.progressNote ? ` ${x.progressNote}` : ''}`,

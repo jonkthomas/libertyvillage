@@ -3,7 +3,7 @@ Description=Publish validated LV digest issues with optional patch text (no mode
 After=network-online.target lv-digest-agent.service
 Wants=network-online.target
 Conflicts=lv-digest-agent.service
-ConditionPathExists=/etc/lv-digest-publisher.token
+OnFailure=lv-digest-failure@publisher.service
 
 [Service]
 Type=oneshot
@@ -11,8 +11,11 @@ User=lv-digest-publisher
 Group=lv-digest-publisher
 SupplementaryGroups=lv-digest
 Environment=HOME=/var/lib/lv-digest-publisher
+UnsetEnvironment=SLACK_WEBHOOK_URL
 # PID 1 reads the root-only file AFTER the model unit has exited. The model
 # cannot read this user's credential directory, files, or /proc environment.
+# Missing credentials fail service setup and trigger OnFailure. A Condition/
+# Assert would prevent activation without putting the unit into failed state.
 LoadCredential=github-token:/etc/lv-digest-publisher.token
 ExecStart=/usr/local/bin/node /opt/lv-digest-agent/agent/publisher.mjs --publish
 TimeoutStartSec=20min
@@ -22,7 +25,7 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ReadOnlyPaths=/var/lib/lv-digest
 ReadWritePaths=/var/lib/lv-digest-publisher
-InaccessiblePaths=-/etc/lv-runner.env -/etc/lv-runner-staging.env -/etc/lv-runner-production.env -/etc/lv-digest-agent.env -/srv/lv-runner -/var/log/lv-runner -/var/log/lv-generator
+InaccessiblePaths=-/etc/lv-runner.env -/etc/lv-runner-staging.env -/etc/lv-runner-production.env -/etc/lv-digest-agent.env -/etc/lv-digest-notifier.env -/var/lib/lv-digest-notifier -/srv/lv-runner -/var/log/lv-runner -/var/log/lv-generator
 ProtectHome=yes
 ProtectProc=invisible
 RestrictSUIDSGID=yes

@@ -359,6 +359,17 @@ function censusWords(census) {
 }
 
 export function alertText(args, plain) {
+  const text = baseAlertText(args, plain);
+  return args.incidentReference ? text.replace(/\nRef: ([^\n]*)$/, (_, ref) => `\nRef: ${ref} · ${args.incidentReference}`) : text;
+}
+function baseAlertText(args, plain) {
+  if (args.topicSupplyIncident) {
+    const supply = args.topicSupplyIncident;
+    return [supply.cause === 'TOPIC_SUPPLY_UNAVAILABLE' ? 'Topic supply could not be verified.' : `Topic supply is low: ${supply.normal ?? 'unknown'} eligible normal intents (target 16; low-water 8).`,
+      `Why it matters: ${supply.rejected} rejected intents; fewer than four weeks of verified supply may remain.`,
+      'What you need to do: Topic discovery owner: restore a complete census and review rejected intents against verified directory facts.',
+      `Ref: supply ${supply.slot}`].join('\n');
+  }
   const generic = `${args.job} did not finish (${args.target}). Details are in the weekly report.\nRef: run ${args.slot}`;
   // D4: the fallback-judge notice is a success-path alert — the generic
   // "did not finish" line must never be used for it. With the formatter it
@@ -406,10 +417,57 @@ function plainAlertText({ job, target, slot, reason = null, codeSuggestion = fal
   return slackBody({ what: `${jobName(job)} on ${site}: ${midSentence(e.title)}. ${e.cause}`, why: e.impact, todo: e.action, link: e.link, ref });
 }
 
-export async function alertFailure({ webhook, job, target, slot, reason = null, codeSuggestion = false, holdCensus = null, holdWeek = null, stuckSubmissionId = null, exhaustedLabel = null, fallbackJudge = null }, fetchImpl = fetch) {
-  if (!webhook) return false;
+async function loadAlertModules() {
+  // Installed standalone runner: the installer copies this small shared closure
+  // beside it, so pre-checkout failures do not depend on a working repo fetch.
+  for (const base of [new URL('../weekly-digest/lib/', import.meta.url), new URL('./lv-runner-alerts/', import.meta.url), pathToFileURL(path.join(repo,'ops/weekly-digest/lib')+path.sep)]) {
+    try { return { ...await import(new URL('runner-alert-contract.mjs',base)), ...await import(new URL('incidents.mjs',base)) }; } catch { /* next supported layout */ }
+  }
+  throw new Error('runner alert modules unavailable');
+}
+
+export async function alertFailure(args, fetchImpl = fetch) {
+  const { webhook, stateFile, log, now = new Date(), receiptStateFile = '/var/lib/lv-ops-fixer/notification-receipts.json' } = args;
+  const safeLog = (event, details) => { try { log?.(event, details); } catch { /* a failed log must not silence the send */ } };
   try {
-    const text = alertText({ job, target, slot, reason, codeSuggestion, holdCensus, holdWeek, stuckSubmissionId, exhaustedLabel, fallbackJudge }, await loadPlainEnglish());
+    let plan, helpers;
+    if (stateFile && !args.codeSuggestion && !args.exhaustedLabel && !args.fallbackJudge) {
+      helpers = await loadAlertModules();
+      plan = helpers.runnerAlertPlan({ ...args, terminal:args.terminal ?? 'failure', observedBlogs:args.observedBlogs ?? null,
+        roundupHeld:Boolean(args.holdCensus), edition:args.holdWeek ?? null, now });
+      if (!plan) return true;
+    }
+    const text = alertText({ ...args, ...(plan ? {incidentReference:helpers.runnerAlertDetails(plan),
+      ...(plan.stage === 'supply' ? {topicSupplyIncident:plan} : {})} : {}) }, await loadPlainEnglish());
+    if (plan) {
+      const record = (status) => safeLog('incident-receipt',{version:1,target:plan.target,job:plan.job,slot:plan.slot,stage:plan.stage,code:plan.code,status,at:new Date(now).toISOString()});
+      let receipts = [];
+      try { receipts = Object.values(helpers.readState(receiptStateFile).incidents); }
+      catch { safeLog('incident-persistence-failed',{stage:'receipt-read',code:'receipt-unavailable'}); }
+      let attempted = false, accepted = false;
+      const send = async(url,init) => {
+        attempted = true;
+        const response = await fetchImpl(url,{...init,body:JSON.stringify({text})});
+        accepted = response.ok;
+        return response;
+      };
+      try {
+        const result = await helpers.deliverIncident({incident:plan,stateFile,webhook,now:new Date(now).toISOString(),receipts,send});
+        const status = result.status === 'already-sent' ? 'sent' : result.status;
+        record(status);
+        return status === 'sent';
+      } catch {
+        safeLog('incident-persistence-failed',{stage:plan.stage,code:'journal-unavailable'});
+        // A journal failure before any network attempt must not silence the
+        // alert. Never issue a second request after an uncertain/accepted send.
+        if (!attempted && webhook) {
+          try { await send(webhook,{method:'POST',headers:{'content-type':'application/json'},signal:AbortSignal.timeout(10_000)}); } catch { /* outcome stays unknown */ }
+        }
+        record('unknown');
+        return accepted;
+      }
+    }
+    if (!webhook) return false;
     const response = await fetchImpl(webhook, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text }), signal: AbortSignal.timeout(10_000) });
     return response.ok;
   } catch { return false; }
@@ -466,6 +524,12 @@ export function runNewsPublish({ discovery, publish, discovered, dryRun = false,
     } catch { /* Missing/malformed artifact or failed logging must not mask the source failure. */ }
     throw error;
   }
+}
+
+export function newsTerminalResult(published, discovered = null) {
+  const decision = summarizeNewsDecision(published, discovered);
+  if (decision.errorCode) throw new Error('news model technical failure');
+  return {noChanges:decision.published !== 1, reason:decision.status === 'no_eligible_candidate' ? 'news-no-eligible-candidate' : 'news-no-post'};
 }
 
 export function parseDiscoveryOutcome(stdout, category) {
@@ -1514,15 +1578,16 @@ export function runWeeklyBlog({ target, slot, request = {}, deps }) {
   const final = call('count');
   deps.log('cadence-count', { week, contentCount: final.contentCount });
   if (final.contentCount >= CADENCE.contentGoal) return { cadenceMet: true, id: lastId, contentCount: final.contentCount };
-  if (late) throw new Error('late smoke; old week missed');
-  if (uncounted) throw new Error('smoked but not counted for week');
-  if (pending) throw new Error('publish or propagation pending');
+  const deficit = (reason) => Object.assign(new Error(reason), {contentCount:final.contentCount});
+  if (late) throw deficit('late smoke; old week missed');
+  if (uncounted) throw deficit('smoked but not counted for week');
+  if (pending) throw deficit('publish or propagation pending');
   if (run.policy.phase === 'final') {
     deps.log('weekly-content-miss', { week, contentCount: final.contentCount, dbOnlyContentCount: final.dbOnly?.contentCount ?? null });
-    throw new Error('weekly content missed');
+    throw deficit('weekly content missed');
   }
   deps.log('cadence-deficit', { week, contentCount: final.contentCount, phase: run.policy.phase });
-  throw new Error('cadence content deficit');
+  throw deficit('cadence content deficit');
 }
 
 // These are the seven explicitly requested historical labels, not publish
@@ -2019,7 +2084,10 @@ async function cadenceDeps(job, target, slot, log, notifications = null) {
     repo, stateRoot, modules: await trustedModules(repo), now: () => new Date(), alertsEnabled: Boolean(process.env.SLACK_WEBHOOK_URL),
     cadenceStartWeek: process.env.CADENCE_START_ISO_WEEK,
     cli: (args, allowExit = []) => cli(args, repo, allowExit),
-    log: (event, details) => logLine(log, event, details),
+    log: (event, details) => {
+      if (event === 'cadence-count' && notifications && Number.isSafeInteger(details.contentCount)) notifications.observedBlogs = details.contentCount;
+      logLine(log, event, details);
+    },
     exportSnapshot: () => exportSnapshot(target, log),
     generate: (title) => generator('weekly-blog', slot, { title }, false, log),
     source: (script, args) => source(script, args, job, log),
@@ -2235,7 +2303,7 @@ async function runJob(job, target, slot, request, log, notifications = {}) {
     const published = readJson(path.join(publish, 'result.json'));
     logLine(log, 'news-decision', summarizeNewsDecision(published, discovered));
     if (request.dryRun) return { dryRun: true };
-    if (published.published !== 1) return { noChanges: true };
+    if (published.published !== 1) return newsTerminalResult(published, discovered);
     if (!fs.existsSync(postsPath)) {
       if (generatedNow && fs.existsSync(path.join(repo, 'data', 'posts.json'))) {
         fs.copyFileSync(path.join(repo, 'data', 'posts.json'), postsPath);
@@ -2262,51 +2330,68 @@ export const SAFE_FAILURES = Object.freeze(new Set([
   'prior roundup slot held', 'prior roundup publication pending', 'prior roundup backlog exceeds recovery budget',
   'prior roundup smoke not current-live',
   'backfill options unsupported', 'backfill not due', 'backfill publication incomplete',
+  'news model technical failure',
 ]));
 export function failureReason(error) {
   return error?.cliFailure?.reason ?? (error instanceof SyntaxError ? 'invalid-json' : SAFE_FAILURES.has(error?.message) ? error.message : 'operational-error');
 }
 
-export async function main(argv = process.argv.slice(2)) {
+export async function main(argv = process.argv.slice(2), deps = {}) {
   const [job, target, slot] = argv;
   slotKey(job, target, slot);
-  fs.mkdirSync(logRoot, { recursive: true, mode: 0o700 });
-  const log = path.join(logRoot, `${job}-${target}-${slot}.jsonl`);
+  const env = deps.env ?? process.env, state = deps.stateRoot ?? stateRoot, logs = deps.logRoot ?? logRoot;
+  const clock = deps.now ?? (() => new Date());
+  fs.mkdirSync(logs, { recursive: true, mode: 0o700 });
+  const log = path.join(logs, `${job}-${target}-${slot}.jsonl`);
+  const notify = (details) => alertFailure({webhook:env.SLACK_WEBHOOK_URL,job,target,slot,stateFile:path.join(state,'incidents.json'),
+    now:clock(),log:(event,detail)=>logLine(log,event,detail),...details},deps.fetch ?? fetch);
+  const terminal = (status) => logLine(log,'terminal-receipt',{version:1,target,job,slot,stage:'terminal',status});
   logLine(log, 'start', { job, target, slot });
   const notifications = {};
   try {
     if (JOBS[job].stagingOnly && target !== 'staging') throw new Error('weekly-roundup is staging-only');
-    assertTarget(process.env, target);
-    if (fs.existsSync('/etc/lv-runner.hold')) throw new Error('runner hold active');
-    const requestPath = path.join(stateRoot, 'requests', `${slot}.json`);
+    assertTarget(env, target);
+    if ((deps.held ?? (() => fs.existsSync('/etc/lv-runner.hold')))()) throw new Error('runner hold active');
+    const requestPath = path.join(state, 'requests', `${slot}.json`);
     const request = fs.existsSync(requestPath) ? readJson(requestPath) : {};
-    const sha = checkout(target, log);
-    const result = await cliFailureLog.run(log, () => runJob(job, target, slot, request, log, notifications));
+    const sha = (deps.checkout ?? checkout)(target, log);
+    const result = await cliFailureLog.run(log, () => (deps.runJob ?? runJob)(job, target, slot, request, log, notifications));
+    if (job === 'weekly-blog' && result?.cadenceMet === false) {
+      const alerted = await notify({terminal:'success',reason:'cadence content deficit',cadenceMet:false,observedBlogs:result.contentCount});
+      if (!alerted) logLine(log,'alert-failed');
+    }
     if (job === 'weekly-roundup' && ['roundup-publication-disabled', 'roundup-hold'].includes(result?.reason)) {
-      const alerted = await alertFailure({ webhook: process.env.SLACK_WEBHOOK_URL, job, target, slot, holdCensus: result.census, holdWeek: result.week });
+      const alerted = await notify({holdCensus:result.census,holdWeek:result.week});
       logLine(log, alerted ? 'roundup-hold-alerted' : 'roundup-hold-alert-skipped', { census: result.census });
     }
     logLine(log, 'success', { sha, result: result && { id: result.id ?? null, dryRun: !!result.dryRun, noChanges: !!result.noChanges, ...(result.cadenceMet !== undefined ? { cadenceMet: result.cadenceMet } : {}), ...(typeof result.reason === 'string' ? { reason: result.reason } : {}) } });
+    terminal('success');
   } catch (error) {
     const reason = failureReason(error);
     const stuckSubmissionId = Number.isSafeInteger(error?.stuckSubmissionId) && error.stuckSubmissionId > 0 ? error.stuckSubmissionId : null;
     logLine(log, 'failure', { error: reason, ...(stuckSubmissionId ? { submissionId: stuckSubmissionId } : {}), ...error?.cliFailure });
-    const alerted = await alertFailure({ webhook: process.env.SLACK_WEBHOOK_URL, job, target, slot, reason, codeSuggestion: reason === 'SEO code suggestion; human PR required', stuckSubmissionId });
+    const alerted = await notify({reason,codeSuggestion:reason === 'SEO code suggestion; human PR required',stuckSubmissionId,
+      cliFailure:error?.cliFailure,observedBlogs:error?.contentCount ?? notifications.observedBlogs ?? null});
     if (!alerted) logLine(log, 'alert-failed');
+    terminal('failure');
     throw new Error(`runner failed: ${job}/${target}/${slot}`);
   } finally {
+    if (notifications.topicSupplyIncident) {
+      const alerted = await notify({topicSupplyIncident:notifications.topicSupplyIncident});
+      if (!alerted) logLine(log,'topic-supply-alert-failed');
+    }
     for (const exhaustedLabel of notifications.backfillExhausted ?? []) {
-      const alerted = await alertFailure({ webhook: process.env.SLACK_WEBHOOK_URL, job, target, slot, exhaustedLabel });
+      const alerted = await notify({exhaustedLabel});
       logLine(log, alerted ? 'backfill-exhausted-alerted' : 'backfill-exhausted-alert-skipped', { label: exhaustedLabel });
     }
     if (notifications.codeSuggestion) {
-      const alerted = await alertFailure({ webhook: process.env.SLACK_WEBHOOK_URL, job, target, slot, codeSuggestion: true });
+      const alerted = await notify({codeSuggestion:true});
       logLine(log, alerted ? 'seo-code-suggestion-notified' : 'seo-code-suggestion-alert-failed');
     }
     if (notifications.fallbackJudge) {
       // D4: a fallback-approved publish is reported through the same webhook
       // path as the runner's other alerts; it never blocks the publication.
-      const alerted = await alertFailure({ webhook: process.env.SLACK_WEBHOOK_URL, job, target, slot, fallbackJudge: notifications.fallbackJudge });
+      const alerted = await notify({fallbackJudge:notifications.fallbackJudge});
       logLine(log, alerted ? 'fallback-judge-notified' : 'fallback-judge-alert-failed', { model: notifications.fallbackJudge });
     }
   }

@@ -16,7 +16,14 @@ import { alertFailure, alertText, SAFE_FAILURES } from '../../ops/exedev-runner/
 import { formatOrphanText, formatSlackText } from '../../scripts/automation/blocked-sentinel.mjs';
 
 const dirname = path.dirname(fileURLToPath(import.meta.url));
-const realShaped = () => JSON.parse(fs.readFileSync(path.join(dirname, 'fixtures', 'digest-model-2026-10-26.json'), 'utf8'));
+const realShaped = () => {
+  const model = JSON.parse(fs.readFileSync(path.join(dirname, 'fixtures', 'digest-model-2026-10-26.json'), 'utf8'));
+  // Synthetic verified-output projection for this reporting scenario. The
+  // historical fixture's sitemap alone does not establish publication credit.
+  model.output = { target: 'production', observer: 'available', weekStart: '2026-10-19', contentCount: 2, newsCount: 0,
+    content: model.posted.items.map((p) => ({ title: p.title, url: p.url, smokePassedAt: p.lastmod })), news: [] };
+  return model;
+};
 
 // Codes the brief names, in the spellings the runner, gate and cadence emit.
 const BRIEF_CODES = [
@@ -120,7 +127,7 @@ test('no raw codes, JSON, slugs, run ids or paths in any Slack message body', as
     const body = text.split('\n').filter((line) => !line.startsWith('Ref: ')).join('\n');
     assert.doesNotMatch(body, RAW, `${name}:\n${text}`);
     assert.match(body, /What you need to do: /, `${name} has no action line`);
-    assert.ok((body.match(/https?:\/\//g) ?? []).length <= (name === 'successMany' ? 10 : 1), `${name} has more than one link`);
+    assert.ok((body.match(/https?:\/\//g) ?? []).length <= (name === 'successMany' ? 10 : name === 'digest' ? 3 : 1), `${name} has unexpected links`);
     assert.ok(text.split('\n').filter((line) => line.startsWith('Ref: ')).length <= 1, `${name} has extra Ref lines`);
   }
   // Repeats stay recognisable: the submission id rides in the Ref line.
@@ -140,7 +147,7 @@ test('digest headline and KPIs render from the real-shaped 2026-10-26 model', ()
   const model = realShaped();
   const x = execSummary(model);
   assert.equal(x.week, 'Oct 19–26, 2026');
-  assert.equal(x.headline, '2 of 2 planned posts went live. Search clicks fell 17% (100 → 83) while impressions rose 7.4%: we are showing up more but ranking lower (average position 9.4 → 12.0).');
+  assert.equal(x.headline, 'ISO week 43: blog 2/2, news 0. Search clicks fell 17% (100 → 83) while impressions rose 7.4%: we are showing up more but ranking lower (average position 9.4 → 12.0).');
   // On plan: the 3 "behind plan" progress checks are settled, not issues; only
   // live-site causes count, each resolved when a later run of the job succeeded.
   assert.equal(x.problems, '2 issues this week, both being retried automatically.');
@@ -154,7 +161,7 @@ test('digest headline and KPIs render from the real-shaped 2026-10-26 model', ()
   assert.match(slackMessage(model), /\nProblems: 2 issues this week, both being retried automatically\. Mid-week progress checks flagged the week as behind 3 times; it finished on plan\.\n/);
   assert.equal(x.ask, 'Nothing needs you this week.');
   assert.deepEqual(x.kpis.map((k) => [k.label, k.display ?? k.value, k.delta, k.better]), [
-    ['Posts live vs plan', '2 of 2', null, true],
+    ['Blogs live vs plan', '2 of 2', null, true],
     ['Search clicks (Oct 19–25)', 83, -17, false],
     ['Search impressions', 10740, 7.4, true],
     ['Average position', 12, 2.6, false],
@@ -166,7 +173,7 @@ test('digest headline and KPIs render from the real-shaped 2026-10-26 model', ()
   assert.deepEqual(x.next.map((n) => n.what).slice(0, 3), ['October catch-up post', 'News check', 'New blog post']);
 
   const html = renderHtml(model);
-  for (const s of ['Week of Oct 19–26, 2026', x.headline, 'Posts live vs plan', '2 of 2', '▼ 17% vs 100 last week · worse',
+  for (const s of ['Week of Oct 19–26, 2026', x.headline, 'Blogs live vs plan', '2 of 2', '▼ 17% vs 100 last week · worse',
     '▲ 2.6 vs 9.4 last week · worse (lower is better)', 'What shipped', 'Jukebox Print &amp; Liberty Village Printing Guide (2026)',
     'What went wrong → what we did', 'Mid-week progress checks flagged the week as behind 3 times; it finished on plan.', 'Catch-up post did not publish', 'Next week', 'Wed and Sun', "What's working",
     'Test site only', '<details>', 'Failures (raw)']) {
@@ -180,7 +187,7 @@ test('digest headline and KPIs render from the real-shaped 2026-10-26 model', ()
 
 test('a week that missed its plan keeps "behind plan" as an issue', () => {
   const model = realShaped();
-  model.posted.items = model.posted.items.slice(0, 1);
+  model.output.content = model.output.content.slice(0, 1); model.output.contentCount = 1;
   const x = execSummary(model);
   assert.equal(x.progressNote, null);
   const behind = x.groups.find((g) => g.title === 'Behind the 2-posts-a-week plan');
@@ -205,7 +212,7 @@ function headlineMatchesBlocks(model) {
 test('headline issue count equals the live-site issue blocks rendered', () => {
   assert.equal(headlineMatchesBlocks(realShaped()), 2);
   const behind = realShaped();
-  behind.posted.items = behind.posted.items.slice(0, 1);
+  behind.output.content = behind.output.content.slice(0, 1); behind.output.contentCount = 1;
   assert.equal(headlineMatchesBlocks(behind), 3);
   const testOnly = realShaped();
   testOnly.failures = testOnly.failures.filter((f) => f.target !== 'production');
@@ -275,9 +282,9 @@ test('digest page and Slack post handle an empty, data-less week', () => {
     gsc: { source: 'unavailable', note: 'not fetched' }, notes: [], links: {},
   };
   const x = execSummary(model);
-  assert.equal(x.headline, 'No posts went live this week (plan: 2). Search data was unavailable this week.');
-  assert.match(slackMessage(model), /Published: nothing this week\./);
+  assert.equal(x.headline, 'ISO week 43: blog unknown/2, news unknown. Search data was unavailable this week.');
+  assert.match(slackMessage(model), /Published: unavailable; publication evidence could not be verified\./);
   const html = renderHtml(model);
-  assert.ok(html.includes('Nothing went live this week.'));
+  assert.ok(html.includes('Publication evidence unavailable.'));
   assert.ok(html.includes('No issues this week.'));
 });
