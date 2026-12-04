@@ -22,6 +22,7 @@ export const JOBS = Object.freeze({
   news: { calendar: '*-*-* 12:17:00 UTC', kind: 'news' },
   'weekly-growth-report': { calendar: 'Thu *-*-* 10:37:00 UTC', kind: null },
   'weekly-blog': { calendar: 'Sun,Wed *-*-* 11:00:00 UTC', kind: 'blog' },
+  'weekly-blog-prepare': { calendar: 'Mon,Tue *-*-* 14:00:00 UTC', kind: 'blog' },
   'october-blog-backfill': { calendar: '*-*-* 15:37:00 UTC', kind: 'blog' },
   // On-demand only (no timer): staging until John authorizes production.
   'weekly-roundup': { calendar: null, kind: 'roundup', stagingOnly: true },
@@ -176,7 +177,7 @@ function cliOperation(args) {
   const subs = command === 'cadence' ? ['preflight', 'reserve-budget', 'reserve', 'renew', 'release', 'attempt', 'attach', 'outcome', 'count', 'consumed', 'unresolved', 'evidence-claim', 'evidence-get', 'evidence-list', 'evidence-unresolved', 'evidence-state', 'evidence-retry', 'current-live', 'evidence-live', 'deadline', 'deliver-alerts', 'status']
     : command === 'refresh' ? ['evaluate', 'plan', 'reserve', 'submit', 'close', 'rollback', 'list'] : [];
   if (subs.includes(args[2])) return `${command}-${args[2]}`;
-  return ['cadence', 'refresh', 'migrate', 'seed', 'submit', 'gate', 'deploy', 'unpublish', 'rollback', 'gc-assets', 'reset', 'export', 'lookup', 'show', 'list', 'pending', 'stats', 'restore-snapshot', 'verify-parity', 'history'].includes(command) ? command : 'unknown-cli';
+  return ['cadence', 'refresh', 'migrate', 'seed', 'submit', 'gate', 'prepare', 'release', 'held-close', 'held-expire', 'deploy', 'unpublish', 'rollback', 'gc-assets', 'reset', 'export', 'lookup', 'show', 'list', 'pending', 'stats', 'restore-snapshot', 'verify-parity', 'history'].includes(command) ? command : 'unknown-cli';
 }
 
 export function classifyCliFailure(binary, args, result, env = process.env) {
@@ -288,6 +289,7 @@ export function gateDiagnostic(result) {
     return { ...(typeof receipt.decision === 'string' && /^[a-z-]{1,40}$/.test(receipt.decision) ? { decision: receipt.decision } : {}),
       ...(typeof receipt.model === 'string' && /^[\w.-]{1,40}\/[\w.-]{1,60}$/.test(receipt.model) ? { model: receipt.model } : {}),
       ...(receipt?.judgedByFallback === true ? { judgedByFallback: true } : {}),
+      ...(receipt?.fallbackJudgeNotice === true && receipt?.judgedByFallback === true ? { fallbackJudgeNotice: true } : {}),
       ...(message ? { message } : {}) };
   } catch { return {}; }
 }
@@ -358,6 +360,17 @@ function censusWords(census) {
 }
 
 export function alertText(args, plain) {
+  const text = baseAlertText(args, plain);
+  return args.incidentReference ? text.replace(/\nRef: ([^\n]*)$/, (_, ref) => `\nRef: ${ref} · ${args.incidentReference}`) : text;
+}
+function baseAlertText(args, plain) {
+  if (args.topicSupplyIncident) {
+    const supply = args.topicSupplyIncident;
+    return [supply.cause === 'TOPIC_SUPPLY_UNAVAILABLE' ? 'Topic supply could not be verified.' : `Topic supply is low: ${supply.normal ?? 'unknown'} eligible normal intents (target 16; low-water 8).`,
+      `Why it matters: ${supply.rejected} rejected intents; fewer than four weeks of verified supply may remain.`,
+      'What you need to do: Topic discovery owner: restore a complete census and review rejected intents against verified directory facts.',
+      `Ref: supply ${supply.slot}`].join('\n');
+  }
   const generic = `${args.job} did not finish (${args.target}). Details are in the weekly report.\nRef: run ${args.slot}`;
   // D4: the fallback-judge notice is a success-path alert — the generic
   // "did not finish" line must never be used for it. With the formatter it
@@ -405,10 +418,57 @@ function plainAlertText({ job, target, slot, reason = null, codeSuggestion = fal
   return slackBody({ what: `${jobName(job)} on ${site}: ${midSentence(e.title)}. ${e.cause}`, why: e.impact, todo: e.action, link: e.link, ref });
 }
 
-export async function alertFailure({ webhook, job, target, slot, reason = null, codeSuggestion = false, holdCensus = null, holdWeek = null, stuckSubmissionId = null, exhaustedLabel = null, fallbackJudge = null }, fetchImpl = fetch) {
-  if (!webhook) return false;
+async function loadAlertModules() {
+  // Installed standalone runner: the installer copies this small shared closure
+  // beside it, so pre-checkout failures do not depend on a working repo fetch.
+  for (const base of [new URL('../weekly-digest/lib/', import.meta.url), new URL('./lv-runner-alerts/', import.meta.url), pathToFileURL(path.join(repo,'ops/weekly-digest/lib')+path.sep)]) {
+    try { return { ...await import(new URL('runner-alert-contract.mjs',base)), ...await import(new URL('incidents.mjs',base)) }; } catch { /* next supported layout */ }
+  }
+  throw new Error('runner alert modules unavailable');
+}
+
+export async function alertFailure(args, fetchImpl = fetch) {
+  const { webhook, stateFile, log, now = new Date(), receiptStateFile = '/var/lib/lv-ops-fixer/notification-receipts.json' } = args;
+  const safeLog = (event, details) => { try { log?.(event, details); } catch { /* a failed log must not silence the send */ } };
   try {
-    const text = alertText({ job, target, slot, reason, codeSuggestion, holdCensus, holdWeek, stuckSubmissionId, exhaustedLabel, fallbackJudge }, await loadPlainEnglish());
+    let plan, helpers;
+    if (stateFile && !args.codeSuggestion && !args.exhaustedLabel && !args.fallbackJudge) {
+      helpers = await loadAlertModules();
+      plan = helpers.runnerAlertPlan({ ...args, terminal:args.terminal ?? 'failure', observedBlogs:args.observedBlogs ?? null,
+        roundupHeld:Boolean(args.holdCensus), edition:args.holdWeek ?? null, now });
+      if (!plan) return true;
+    }
+    const text = alertText({ ...args, ...(plan ? {incidentReference:helpers.runnerAlertDetails(plan),
+      ...(plan.stage === 'supply' ? {topicSupplyIncident:plan} : {})} : {}) }, await loadPlainEnglish());
+    if (plan) {
+      const record = (status) => safeLog('incident-receipt',{version:1,target:plan.target,job:plan.job,slot:plan.slot,stage:plan.stage,code:plan.code,status,at:new Date(now).toISOString()});
+      let receipts = [];
+      try { receipts = Object.values(helpers.readState(receiptStateFile).incidents); }
+      catch { safeLog('incident-persistence-failed',{stage:'receipt-read',code:'receipt-unavailable'}); }
+      let attempted = false, accepted = false;
+      const send = async(url,init) => {
+        attempted = true;
+        const response = await fetchImpl(url,{...init,body:JSON.stringify({text})});
+        accepted = response.ok;
+        return response;
+      };
+      try {
+        const result = await helpers.deliverIncident({incident:plan,stateFile,webhook,now:new Date(now).toISOString(),receipts,send});
+        const status = result.status === 'already-sent' ? 'sent' : result.status;
+        record(status);
+        return status === 'sent';
+      } catch {
+        safeLog('incident-persistence-failed',{stage:plan.stage,code:'journal-unavailable'});
+        // A journal failure before any network attempt must not silence the
+        // alert. Never issue a second request after an uncertain/accepted send.
+        if (!attempted && webhook) {
+          try { await send(webhook,{method:'POST',headers:{'content-type':'application/json'},signal:AbortSignal.timeout(10_000)}); } catch { /* outcome stays unknown */ }
+        }
+        record('unknown');
+        return accepted;
+      }
+    }
+    if (!webhook) return false;
     const response = await fetchImpl(webhook, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text }), signal: AbortSignal.timeout(10_000) });
     return response.ok;
   } catch { return false; }
@@ -465,6 +525,12 @@ export function runNewsPublish({ discovery, publish, discovered, dryRun = false,
     } catch { /* Missing/malformed artifact or failed logging must not mask the source failure. */ }
     throw error;
   }
+}
+
+export function newsTerminalResult(published, discovered = null) {
+  const decision = summarizeNewsDecision(published, discovered);
+  if (decision.errorCode) throw new Error('news model technical failure');
+  return {noChanges:decision.published !== 1, reason:decision.status === 'no_eligible_candidate' ? 'news-no-eligible-candidate' : 'news-no-post'};
 }
 
 export function parseDiscoveryOutcome(stdout, category) {
@@ -615,7 +681,7 @@ function generator(job, slot, topic, dryRun, log, notifications = {}) {
     const exportedPosts = job === 'weekly-blog' || topic?.refresh ? readJson(path.join(repo, 'data', `${topic?.refresh?.dataset ?? 'posts'}.json`)) : null;
     const requestDir = path.join(stateRoot, 'generator-requests');
     fs.mkdirSync(requestDir, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(path.join(requestDir, `${slot}.json`), `${JSON.stringify({ topic: topic?.title ?? '', dryRun, ...(topic?.refresh ? { refresh: topic.refresh } : {}) })}\n`, { mode: 0o600 });
+    fs.writeFileSync(path.join(requestDir, `${slot}.json`), `${JSON.stringify({ topic: topic?.title ?? '', dryRun, ...(topic?.refresh ? { refresh: topic.refresh } : {}), ...(topic?.heldSchedule ? { heldSchedule: topic.heldSchedule } : {}) })}\n`, { mode: 0o600 });
     // The root-owned helper validates this path, changes ownership, and starts a
     // transient service as lv-generator with strict filesystem protection.
     const helper = '/usr/local/libexec/lv-runner-generator';
@@ -742,7 +808,7 @@ function gate(id, target, actor, log, notifications = null) {
   const diagnostic = gateDiagnostic(result);
   logLine(log, 'gate', { id, exit: result.code, ...diagnostic });
   // D4: a fallback-approved publish is surfaced as a notification, never a block.
-  if (diagnostic.judgedByFallback && notifications) notifications.fallbackJudge ??= diagnostic.model;
+  if (diagnostic.fallbackJudgeNotice && notifications) notifications.fallbackJudge ??= diagnostic.model;
   if (result.code === 2) throw new Error('gate blocked or rejected');
   if (result.code === 3) {
     const resume = cli(['deploy', '--target', target], repo, [3]);
@@ -803,15 +869,16 @@ function cadenceCaller(deps, target, week) {
   return (sub, extra = []) => parseJson(deps.cli(['cadence', sub, '--week-start', week, '--target', target, ...extra.map(String)]).stdout);
 }
 
-function gateState(deps, target, id, actor) {
+function gateState(deps, target, id, actor, { mode = 'gate', token, response } = {}) {
   // Gate exits 1 both after a durably notified terminal fixer error AND on
   // operational failures (e.g. a failed notification). Never let a later
   // `show` of the terminal state hide the original transport failure.
-  const result = deps.cli(['gate', '--submission', String(id), '--target', target, '--actor', actor], [1, 2, 3]);
+  const result = response ?? deps.cli([mode, '--submission', String(id), '--target', target, '--actor', actor,
+    ...(mode === 'release' ? ['--token', token] : [])], [1, 2, 3]);
   const diagnostic = gateDiagnostic(result);
   deps.log('gate', { id, exit: result.code, ...result.cliFailure, ...diagnostic });
   // D4: surface a fallback-approved publish; the notification never blocks it.
-  if (diagnostic.judgedByFallback) deps.onFallbackJudge?.(diagnostic.model);
+  if (diagnostic.fallbackJudgeNotice) deps.onFallbackJudge?.(diagnostic.model);
   if (result.code === 1) {
     let receipt;
     if (typeof result.stdout === 'string' && Buffer.byteLength(result.stdout) <= 8192) {
@@ -820,7 +887,7 @@ function gateState(deps, target, id, actor) {
     if (Number(receipt?.submissionId) !== Number(id) || receipt?.state !== 'error'
       || receipt?.decision !== 'error' || receipt?.notified !== true || receipt?.error) {
       const failure = new Error('content gate failed');
-      failure.cliFailure = result.cliFailure ?? classifyCliFailure(node, ['scripts/content/cli.mjs', 'gate'], { stdout: result.stdout, stderr: result.stderr, status: 1, elapsedMs: result.elapsedMs });
+      failure.cliFailure = result.cliFailure ?? classifyCliFailure(node, ['scripts/content/cli.mjs', mode], { stdout: result.stdout, stderr: result.stderr, status: 1, elapsedMs: result.elapsedMs });
       throw failure;
     }
   }
@@ -831,6 +898,8 @@ function gateState(deps, target, id, actor) {
   }
   // Only the trusted DB decides smoke; scratch receipts are never read.
   const submission = parseJson(deps.cli(['show', '--submission', String(id), '--target', target]).stdout).submission;
+  if (submission?.state === 'prepared') return { state: 'held', prepared: true };
+  if (submission?.held_binding && submission.live_seq == null && ['rejected','blocked','error'].includes(submission.state)) return { state: 'closed', needsClaim: true };
   if (submission?.state === 'published') return submission.smoke_passed_at ? { state: 'smoked', smokedAt: submission.smoke_passed_at } : { state: 'published' };
   if (['rejected', 'blocked', 'error'].includes(submission?.state)) return { state: submission.state };
   if (result.code === 2) return { state: 'rejected' };
@@ -960,6 +1029,34 @@ function resumeOpenAttempt(deps, ctx, attempt, token) {
   else if (Number(attempt.submission_id) !== Number(found.submissionId)) throw new Error('idempotency kind mismatch');
   deps.log('resume', { id: found.submissionId, ordinal: attempt.ordinal });
   ctx.call('renew', ['--lane', ctx.lane, '--slot-number', attempt.slot_number, '--token', token, '--lease-seconds', CADENCE.leaseSeconds]);
+  const submission = parseJson(deps.cli(['show', '--submission', String(found.submissionId), '--target', ctx.target]).stdout).submission;
+  // Preparation cannot advance ordinary work through gate/deploy/smoke.
+  if (ctx.prepareOnly && !submission.held_binding) return { state: 'pending', id: found.submissionId };
+  if (ctx.prepareOnly && submission.state === 'published') return { state: 'pending', id: found.submissionId };
+  if (submission.held_binding && submission.live_seq == null) {
+    if (['rejected','blocked','error'].includes(submission.state)) return { state: 'closed', needsClaim: true };
+    const close = (reason) => {
+      deps.cli(['held-close', '--submission', String(found.submissionId), '--target', ctx.target, '--actor', ctx.actor, '--reason', reason]);
+      deps.log('held-closed', { id: found.submissionId, reason });
+      return { state: 'closed', needsClaim: true, id: found.submissionId };
+    };
+    if (ctx.call('count').contentCount >= CADENCE.contentGoal) return close('held-cancelled');
+    try {
+      if (submission.state === 'preparing') {
+        const prepared = gateState(deps, ctx.target, found.submissionId, ctx.actor, { mode: 'prepare' });
+        if (prepared.state !== 'held') return { ...prepared, id: found.submissionId };
+      }
+      if (ctx.prepareOnly || deps.now() < new Date(submission.release_at)) return { state: 'held', prepared: true, id: found.submissionId };
+      const released = gateState(deps, ctx.target, found.submissionId, ctx.actor, { mode: 'release', token });
+      if (released.state === 'closed') return { ...released, id: found.submissionId };
+      return { state: settleAttempt(deps, ctx, key, token, found.submissionId, released), id: found.submissionId };
+    } catch (error) {
+      if (!['cli-state','cli-validation','cli-conflict'].includes(error?.cliFailure?.reason)) throw error;
+      const current = parseJson(deps.cli(['show', '--submission', String(found.submissionId), '--target', ctx.target]).stdout).submission;
+      if (!['preparing','prepared'].includes(current.state) || current.live_seq != null) throw error;
+      return close('held-expired');
+    }
+  }
   const gate = gateState(deps, ctx.target, found.submissionId, ctx.actor);
   return { state: settleAttempt(deps, ctx, key, token, found.submissionId, gate), id: found.submissionId };
 }
@@ -1191,7 +1288,7 @@ function checkDraftBinding(run, pack, snapshot) {
   let imagePaths = [];
   try { imagePaths = fs.readdirSync(path.join(run.deps.repo, 'public', 'images', 'blog')).filter((name) => /^[a-z0-9-]+\.jpg$/.test(name)).slice(0, 5000).map((name) => `/images/blog/${name}`); }
   catch { /* no blog images */ }
-  const checked = run.deps.modules.checkDraftAgainstPack(added[0], pack, { businesses: snapshot.businesses, posts: snapshot.posts, services: snapshot.services, topics: snapshot.topics, imagePaths, now: run.deps.now(), requireRealDate: true });
+  const checked = run.deps.modules.checkDraftAgainstPack(added[0], pack, { businesses: snapshot.businesses, posts: snapshot.posts, services: snapshot.services, topics: snapshot.topics, imagePaths, now: run.deps.now(), publicationAt: run.releaseAt ? new Date(run.releaseAt) : run.deps.now(), requireRealDate: true });
   if (checked.ok) return null;
   run.deps.log('draft-unbound', { errors: [...new Set(checked.errors.map((error) => String(error).split(':')[0].slice(0, 40)))].slice(0, 10),
     message: diagnosticMessage(checked.errors.join('; ')) });
@@ -1227,11 +1324,11 @@ function attemptBlogIntent(run, slotNumber, token, candidate, snapshot, existing
   };
   const packPath = writeTrustedPack(run, key, candidate.pack);
   let changed;
-  try { changed = deps.generate(candidate.title); }
+  try { changed = deps.generate(candidate.title, run.releaseAt ? { target: run.target, weekStart: run.week, slotNumber, releaseAt: run.releaseAt } : undefined); }
   catch (error) {
     if (error?.message === 'blog generated no post') {
       const result = fail('no-post', error.validationCodes);
-      if (error.groundedRefusal && !candidate.reserve && !existing && !evidence) return { ...result, refusal: { candidate, snapshot, key, reason: error.groundedRefusal } };
+      if (error.groundedRefusal && !run.prepareOnly && !candidate.reserve && !existing && !evidence) return { ...result, refusal: { candidate, snapshot, key, reason: error.groundedRefusal } };
       return result;
     }
     fail('generator-error');
@@ -1242,8 +1339,22 @@ function attemptBlogIntent(run, slotNumber, token, candidate, snapshot, existing
   const unbound = checkDraftBinding(run, candidate.pack, snapshot);
   if (unbound) return fail(`draft-${unbound}`);
   let submitted;
-  try { submitted = parseJson(deps.cli(['submit', '--dir', '.', '--kind', 'blog', '--idempotency-key', key, '--actor', run.actor, '--source-pack', packPath]).stdout); }
+  let preparation;
+  try {
+    const response = deps.cli([run.prepareOnly ? 'prepare' : 'submit', '--dir', '.', '--kind', 'blog', '--idempotency-key', key, '--actor', run.actor, '--source-pack', packPath,
+      ...(run.prepareOnly ? ['--week-start', run.week, '--slot-number', String(slotNumber), '--release-at', run.releaseAt, '--token', token] : [])], run.prepareOnly ? [1,2] : []);
+    if (run.prepareOnly) preparation = response;
+    submitted = parseJson(response.stdout);
+    if (run.prepareOnly && response.code && !submitted.submissionId) {
+      const found = parseJson(deps.cli(['lookup', '--idempotency-key', key, '--target', run.target]).stdout);
+      const failure = Object.assign(new Error('content gate failed'), { cliFailure: response.cliFailure });
+      if (found.submissionId != null) { failure.stuckSubmissionId = Number(found.submissionId); throw failure; }
+      if (['cli-validation','cli-conflict','cli-state'].includes(response.cliFailure?.reason)) return fail('submit-refused');
+      throw failure;
+    }
+  }
   catch (error) {
+    if (error?.stuckSubmissionId) throw error;
     if (['cli-validation', 'cli-conflict'].includes(error?.cliFailure?.reason)) {
       deps.log('submit-refused', { ...error.cliFailure });
       return fail('submit-refused');
@@ -1253,6 +1364,9 @@ function attemptBlogIntent(run, slotNumber, token, candidate, snapshot, existing
   if (submitted.voiceWarnings) deps.log('lv-voice-warning', submitted.voiceWarnings);
   if (submitted.submissionId == null) return fail('no-submission');
   deps.log('submission', { id: submitted.submissionId });
+  if (run.prepareOnly) {
+    return { ...gateState(deps, run.target, submitted.submissionId, run.actor, { mode: 'prepare', response: preparation }), id: submitted.submissionId };
+  }
   call('attach', ['--idempotency-key', key, '--token', token, '--submission-id', submitted.submissionId]);
   call('renew', ['--lane', 'content', '--slot-number', slotNumber, '--token', token, '--lease-seconds', CADENCE.leaseSeconds]);
   const gate = gateState(deps, run.target, submitted.submissionId, run.actor);
@@ -1287,6 +1401,8 @@ function processContentSlot(run, slotNumber, { resumeOnly = false } = {}) {
     return { state: 'held' };
   }
   const token = reservation.token;
+  let claimClosed = false;
+  if (run.prepareOnly) run.releaseAt = new Date(Date.parse(`${run.week}T11:00:00Z`) + (slotNumber === 1 ? 2 : 6) * 86400000).toISOString();
   try {
     const attemptsOf = () => call('status').attempts.filter((a) => a.lane === 'content' && Number(a.slot_number) === slotNumber).sort(byOrdinal);
     let attempts = attemptsOf();
@@ -1295,6 +1411,7 @@ function processContentSlot(run, slotNumber, { resumeOnly = false } = {}) {
     if (latest && isOpen(latest)) {
       let resumed = resumeOpenAttempt(deps, run, latest, token);
       if (resumed.state === 'no-submission') resumed = retryBlogAttempt(run, slotNumber, token, latest);
+      if (resumed.needsClaim) { claimClosed = true; return processContentSlot(run, slotNumber, { resumeOnly }); }
       if (resumed.state !== 'closed') return resumed;
       attempts = attemptsOf();
     }
@@ -1312,6 +1429,7 @@ function processContentSlot(run, slotNumber, { resumeOnly = false } = {}) {
       } else normalLeft -= 1;
       run.budget -= 1;
       const result = attemptBlogIntent(run, slotNumber, token, candidate, snapshot);
+      if (result.needsClaim) { claimClosed = true; return processContentSlot(run, slotNumber, { resumeOnly }); }
       if ((result.refusal && !run.evidencePassUsed) || (!result.refusal && result.state !== 'closed')) return result;
     }
     deps.log('cadence-slot-exhausted', { slot: slotNumber, budget: run.budget, normalLeft: Math.max(0, normalLeft), reserveLeft: run.reserveLeft });
@@ -1320,7 +1438,7 @@ function processContentSlot(run, slotNumber, { resumeOnly = false } = {}) {
     // The lease is always released. A pending publication keeps its DB attempt
     // open (outcome null/published), which fences the slot: the next run resumes
     // that same idempotency key instead of drafting a new candidate.
-    try { call('release', ['--lane', 'content', '--slot-number', slotNumber, '--token', token]); }
+    try { if (!claimClosed) call('release', ['--lane', 'content', '--slot-number', slotNumber, '--token', token]); }
     catch (error) { deps.log('cadence-release-failed', { slot: slotNumber, reason: error?.cliFailure?.reason ?? 'operational-error' }); }
   }
 }
@@ -1413,7 +1531,7 @@ function continueEvidence(run, evidence, allowSource) {
 }
 
 function handleEvidenceRefusal(run, refusal) {
-  if (run.evidencePassUsed || run.call('count').contentCount >= CADENCE.contentGoal) return { state: 'closed' };
+  if (run.prepareOnly || run.evidencePassUsed || run.call('count').contentCount >= CADENCE.contentGoal) return { state: 'closed' };
   run.evidencePassUsed = true;
   const { candidate, snapshot, key } = refusal;
   if (!run.deps.modules.verifySourcePack(candidate.pack, { businesses: snapshot.businesses, posts: snapshot.posts,
@@ -1428,9 +1546,15 @@ function handleEvidenceRefusal(run, refusal) {
 export function runWeeklyBlog({ target, slot, request = {}, deps }) {
   const now = deps.now();
   const week = deps.modules.weekStartUtc(now);
-  evaluatePriorWeek(deps, target, week, now);
-  const remainingBudget = recoverPriorContent(deps, target, slot, week);
-  recoverPriorEvidence(deps, target, week);
+  const prepareOnly = request.prepareOnly === true;
+  if (prepareOnly && ![1,2].includes(now.getUTCDay())) throw new Error('held preparation requires Monday/Tuesday');
+  if (!prepareOnly) evaluatePriorWeek(deps, target, week, now);
+  const closures = parseJson(deps.cli(['held-expire', '--target', target, '--actor', `runner:weekly-blog#${slot}`]).stdout);
+  deps.log('held-expired', { count: closures.length });
+  if (prepareOnly && cadenceCaller(deps, target, week)('unresolved', ['--lane', 'content', '--limit', '21'])
+    .some((attempt) => attempt.week_start_utc < week)) throw new Error('prior content publication pending');
+  const remainingBudget = prepareOnly ? CADENCE.generationsPerRun : recoverPriorContent(deps, target, slot, week);
+  if (!prepareOnly) recoverPriorEvidence(deps, target, week);
   const call = cadenceCaller(deps, target, week);
   const count = call('count');
   deps.log('cadence-count', { week, contentCount: count.contentCount });
@@ -1440,7 +1564,7 @@ export function runWeeklyBlog({ target, slot, request = {}, deps }) {
   // inside checkTopicGroundability); never local state.
   const consumed = new Set(call('consumed'));
   const run = {
-    deps, call, target, slot, week, request, kind: 'blog', lane: 'content', policy: dayPolicy(now),
+    deps, call, target, slot, week, request, prepareOnly, kind: 'blog', lane: 'content', policy: prepareOnly ? { phase: 'prepare', reserveAllowed: false } : dayPolicy(now),
     actor: `runner:weekly-blog#${slot}`, owner: `runner:weekly-blog:${target}:${slot}`,
     consumed, weekFingerprints: new Set(content.map((attempt) => attempt.intent_fingerprint)),
     budget: remainingBudget, reserveLeft: Math.max(0, CADENCE.reservePerWeek - reserves.used),
@@ -1448,7 +1572,7 @@ export function runWeeklyBlog({ target, slot, request = {}, deps }) {
     reservedCategories: new Set(reserves.categories),
     evidencePassUsed: false,
   };
-  for (const evidence of call('evidence-list')) {
+  for (const evidence of prepareOnly ? [] : call('evidence-list')) {
     if (evidence.state === 'retry') continue;
     run.evidencePassUsed = true;
     const resumed = continueEvidence(run, evidence, false);
@@ -1461,7 +1585,7 @@ export function runWeeklyBlog({ target, slot, request = {}, deps }) {
   if (!request.topic) {
     const before = observeTopicSupply({ target, week, deps, measure: () => eligibleInventory(run, deps.exportSnapshot()) });
     deps.log('cadence-inventory', { week, ...before });
-    if (before.complete && before.low && typeof deps.replenish === 'function') {
+    if (!prepareOnly && before.complete && before.low && typeof deps.replenish === 'function') {
       try { deps.replenish(week, { snapshot: deps.exportSnapshot(), consumed: [...new Set([...consumed, ...run.weekFingerprints])] }); }
       catch (error) { deps.log('cadence-inventory-replenish-failed', { week, reason: failureReason(error), ...error?.cliFailure }); }
       // Discovery may have written a queue file without passing its trusted
@@ -1470,7 +1594,13 @@ export function runWeeklyBlog({ target, slot, request = {}, deps }) {
       deps.log('cadence-inventory-recheck', { week, ...after });
     }
   }
-  if (count.contentCount >= CADENCE.contentGoal) return { cadenceMet: true, noChanges: true, contentCount: count.contentCount };
+  if (count.contentCount >= CADENCE.contentGoal) {
+    for (const attempt of content.filter(a => a.submission_id && isOpen(a))) {
+      const sub = parseJson(deps.cli(['show', '--submission', String(attempt.submission_id), '--target', target]).stdout).submission;
+      if (['preparing','prepared'].includes(sub.state)) deps.cli(['held-close', '--submission', String(attempt.submission_id), '--target', target, '--actor', run.actor, '--reason', 'held-cancelled']);
+    }
+    return { cadenceMet: true, noChanges: true, contentCount: count.contentCount, ...(prepareOnly ? { prepareOnly, preparedCount: 0 } : {}) };
+  }
   deps.log('cadence-plan', { week, phase: run.policy.phase, reserveAllowed: run.policy.reserveAllowed });
   const live = new Set(count.content.map((item) => Number(item.submissionId)));
   let have = count.contentCount;
@@ -1478,9 +1608,10 @@ export function runWeeklyBlog({ target, slot, request = {}, deps }) {
   let uncounted = false;
   let late = false;
   let lastId = null;
+  let preparedCount = 0;
   // Evidence retries can occupy slots beyond the goal-driven loop. Reconcile
   // them first under their original key, including after a week rollover.
-  for (const attempt of content.filter((item) => Number(item.slot_number) > 2 && !isBackfillSlot(item.slot_number) && isOpen(item))) {
+  for (const attempt of prepareOnly ? [] : content.filter((item) => Number(item.slot_number) > 2 && !isBackfillSlot(item.slot_number) && isOpen(item))) {
     const result = processContentSlot(run, Number(attempt.slot_number), { resumeOnly: true });
     if (result.state === 'pending' || result.state === 'deferred' || result.state === 'uncounted') pending = true;
     if (result.state === 'late-smoke') late = true;
@@ -1488,7 +1619,7 @@ export function runWeeklyBlog({ target, slot, request = {}, deps }) {
   // Slots 1..2; a consumed slot whose post left the live count (unpublish,
   // supersede) is final, so catch-up opens the next slot number instead.
   let consumedSlots = 0;
-  for (let slotNumber = 1; slotNumber <= Math.min(CADENCE.maxContentSlot, CADENCE.contentGoal + consumedSlots) && have < CADENCE.contentGoal; slotNumber++) {
+  for (let slotNumber = 1; slotNumber <= (prepareOnly ? 2 : Math.min(CADENCE.maxContentSlot, CADENCE.contentGoal + consumedSlots)) && have < CADENCE.contentGoal; slotNumber++) {
     let result = processContentSlot(run, slotNumber);
     if (result.refusal) {
       result = handleEvidenceRefusal(run, result.refusal);
@@ -1496,6 +1627,7 @@ export function runWeeklyBlog({ target, slot, request = {}, deps }) {
       if (result.state === 'closed') result = processContentSlot(run, slotNumber);
     }
     if (result.id != null) lastId = result.id;
+    if (result.prepared) preparedCount++;
     if (result.state === 'consumed' && !live.has(result.consumedId)) consumedSlots += 1;
     if (result.state === 'counted') {
       if (!live.has(Number(result.id))) have += 1;
@@ -1512,16 +1644,19 @@ export function runWeeklyBlog({ target, slot, request = {}, deps }) {
   // Only the DB count for this week decides success; local smoke state never does.
   const final = call('count');
   deps.log('cadence-count', { week, contentCount: final.contentCount });
+  if (prepareOnly && final.contentCount + preparedCount >= CADENCE.contentGoal) return { prepareOnly, preparedCount, contentCount: final.contentCount, id: lastId };
+  if (!prepareOnly && final.contentCount + preparedCount >= CADENCE.contentGoal && preparedCount) return { contentCount: final.contentCount, heldCount: preparedCount, reason: 'held-for-scheduled-release', id: lastId };
   if (final.contentCount >= CADENCE.contentGoal) return { cadenceMet: true, id: lastId, contentCount: final.contentCount };
-  if (late) throw new Error('late smoke; old week missed');
-  if (uncounted) throw new Error('smoked but not counted for week');
-  if (pending) throw new Error('publish or propagation pending');
+  const deficit = (reason) => Object.assign(new Error(reason), {contentCount:final.contentCount});
+  if (late) throw deficit('late smoke; old week missed');
+  if (uncounted) throw deficit('smoked but not counted for week');
+  if (pending) throw deficit('publish or propagation pending');
   if (run.policy.phase === 'final') {
     deps.log('weekly-content-miss', { week, contentCount: final.contentCount, dbOnlyContentCount: final.dbOnly?.contentCount ?? null });
-    throw new Error('weekly content missed');
+    throw deficit('weekly content missed');
   }
   deps.log('cadence-deficit', { week, contentCount: final.contentCount, phase: run.policy.phase });
-  throw new Error('cadence content deficit');
+  throw deficit('cadence content deficit');
 }
 
 // These are the seven explicitly requested historical labels, not publish
@@ -2018,9 +2153,12 @@ async function cadenceDeps(job, target, slot, log, notifications = null) {
     repo, stateRoot, modules: await trustedModules(repo), now: () => new Date(), alertsEnabled: Boolean(process.env.SLACK_WEBHOOK_URL),
     cadenceStartWeek: process.env.CADENCE_START_ISO_WEEK,
     cli: (args, allowExit = []) => cli(args, repo, allowExit),
-    log: (event, details) => logLine(log, event, details),
+    log: (event, details) => {
+      if (event === 'cadence-count' && notifications && Number.isSafeInteger(details.contentCount)) notifications.observedBlogs = details.contentCount;
+      logLine(log, event, details);
+    },
     exportSnapshot: () => exportSnapshot(target, log),
-    generate: (title) => generator('weekly-blog', slot, { title }, false, log),
+    generate: (title, heldSchedule) => generator('weekly-blog', slot, { title, ...(heldSchedule ? { heldSchedule } : {}) }, false, log),
     source: (script, args) => source(script, args, job, log),
     onTopicSupplyIncident: (incident) => { if (notifications) notifications.topicSupplyIncident = incident; },
     ...(onFallbackJudge ? { onFallbackJudge } : {}),
@@ -2136,7 +2274,8 @@ async function runRefresh(target, slot, request, log, notifications) {
 }
 
 async function runJob(job, target, slot, request, log, notifications = {}) {
-  if (job === 'weekly-blog' || job === 'weekly-roundup' || job === 'october-blog-backfill') {
+  if (job === 'weekly-blog-prepare' && process.env.LV_HELD_PREPARE_ENABLED !== '1') return { noChanges: true, reason: 'held-preparation-disabled' };
+  if (job === 'weekly-blog' || job === 'weekly-blog-prepare' || job === 'weekly-roundup' || job === 'october-blog-backfill') {
     await runCadencePreflight(target, { log: (event, detail) => logLine(log, event, detail) });
     logLine(log, 'cadence-schema-ready');
   }
@@ -2161,11 +2300,11 @@ async function runJob(job, target, slot, request, log, notifications = {}) {
     deps.onBackfillExhausted = (label) => (notifications.backfillExhausted ??= []).push(label);
     return runOctoberBackfill({ target, slot, request, deps });
   }
-  if (job === 'weekly-blog') {
-    if (!request.dryRun) return runWeeklyBlog({ target, slot, request, deps: await cadenceDeps(job, target, slot, log, notifications) });
+  if (job === 'weekly-blog' || job === 'weekly-blog-prepare') {
+    if (!request.dryRun) return runWeeklyBlog({ target, slot, request: { ...request, prepareOnly: job === 'weekly-blog-prepare' }, deps: await cadenceDeps('weekly-blog', target, slot, log, notifications) });
     cli(['export', '--root', '.', '--target', target]);
     logLine(log, 'export');
-    const changed = generator(job, slot, request.topic ? { title: request.topic } : null, true, log, notifications);
+    const changed = generator('weekly-blog', slot, request.topic ? { title: request.topic } : null, true, log, notifications);
     return { dryRun: true, paths: changed.length };
   }
   if (job === 'topic-discovery' && !request.dryRun) {
@@ -2234,7 +2373,7 @@ async function runJob(job, target, slot, request, log, notifications = {}) {
     const published = readJson(path.join(publish, 'result.json'));
     logLine(log, 'news-decision', summarizeNewsDecision(published, discovered));
     if (request.dryRun) return { dryRun: true };
-    if (published.published !== 1) return { noChanges: true };
+    if (published.published !== 1) return newsTerminalResult(published, discovered);
     if (!fs.existsSync(postsPath)) {
       if (generatedNow && fs.existsSync(path.join(repo, 'data', 'posts.json'))) {
         fs.copyFileSync(path.join(repo, 'data', 'posts.json'), postsPath);
@@ -2261,51 +2400,68 @@ export const SAFE_FAILURES = Object.freeze(new Set([
   'prior roundup slot held', 'prior roundup publication pending', 'prior roundup backlog exceeds recovery budget',
   'prior roundup smoke not current-live',
   'backfill options unsupported', 'backfill not due', 'backfill publication incomplete',
+  'news model technical failure',
 ]));
 export function failureReason(error) {
   return error?.cliFailure?.reason ?? (error instanceof SyntaxError ? 'invalid-json' : SAFE_FAILURES.has(error?.message) ? error.message : 'operational-error');
 }
 
-export async function main(argv = process.argv.slice(2)) {
+export async function main(argv = process.argv.slice(2), deps = {}) {
   const [job, target, slot] = argv;
   slotKey(job, target, slot);
-  fs.mkdirSync(logRoot, { recursive: true, mode: 0o700 });
-  const log = path.join(logRoot, `${job}-${target}-${slot}.jsonl`);
+  const env = deps.env ?? process.env, state = deps.stateRoot ?? stateRoot, logs = deps.logRoot ?? logRoot;
+  const clock = deps.now ?? (() => new Date());
+  fs.mkdirSync(logs, { recursive: true, mode: 0o700 });
+  const log = path.join(logs, `${job}-${target}-${slot}.jsonl`);
+  const notify = (details) => alertFailure({webhook:env.SLACK_WEBHOOK_URL,job:job === 'weekly-blog-prepare' ? 'weekly-blog' : job,target,slot,stateFile:path.join(state,'incidents.json'),
+    now:clock(),log:(event,detail)=>logLine(log,event,detail),...details},deps.fetch ?? fetch);
+  const terminal = (status) => logLine(log,'terminal-receipt',{version:1,target,job,slot,stage:'terminal',status});
   logLine(log, 'start', { job, target, slot });
   const notifications = {};
   try {
     if (JOBS[job].stagingOnly && target !== 'staging') throw new Error('weekly-roundup is staging-only');
-    assertTarget(process.env, target);
-    if (fs.existsSync('/etc/lv-runner.hold')) throw new Error('runner hold active');
-    const requestPath = path.join(stateRoot, 'requests', `${slot}.json`);
+    assertTarget(env, target);
+    if ((deps.held ?? (() => fs.existsSync('/etc/lv-runner.hold')))()) throw new Error('runner hold active');
+    const requestPath = path.join(state, 'requests', `${slot}.json`);
     const request = fs.existsSync(requestPath) ? readJson(requestPath) : {};
-    const sha = checkout(target, log);
-    const result = await cliFailureLog.run(log, () => runJob(job, target, slot, request, log, notifications));
+    const sha = (deps.checkout ?? checkout)(target, log);
+    const result = await cliFailureLog.run(log, () => (deps.runJob ?? runJob)(job, target, slot, request, log, notifications));
+    if (job === 'weekly-blog' && result?.cadenceMet === false) {
+      const alerted = await notify({terminal:'success',reason:'cadence content deficit',cadenceMet:false,observedBlogs:result.contentCount});
+      if (!alerted) logLine(log,'alert-failed');
+    }
     if (job === 'weekly-roundup' && ['roundup-publication-disabled', 'roundup-hold'].includes(result?.reason)) {
-      const alerted = await alertFailure({ webhook: process.env.SLACK_WEBHOOK_URL, job, target, slot, holdCensus: result.census, holdWeek: result.week });
+      const alerted = await notify({holdCensus:result.census,holdWeek:result.week});
       logLine(log, alerted ? 'roundup-hold-alerted' : 'roundup-hold-alert-skipped', { census: result.census });
     }
     logLine(log, 'success', { sha, result: result && { id: result.id ?? null, dryRun: !!result.dryRun, noChanges: !!result.noChanges, ...(result.cadenceMet !== undefined ? { cadenceMet: result.cadenceMet } : {}), ...(typeof result.reason === 'string' ? { reason: result.reason } : {}) } });
+    terminal('success');
   } catch (error) {
     const reason = failureReason(error);
     const stuckSubmissionId = Number.isSafeInteger(error?.stuckSubmissionId) && error.stuckSubmissionId > 0 ? error.stuckSubmissionId : null;
     logLine(log, 'failure', { error: reason, ...(stuckSubmissionId ? { submissionId: stuckSubmissionId } : {}), ...error?.cliFailure });
-    const alerted = await alertFailure({ webhook: process.env.SLACK_WEBHOOK_URL, job, target, slot, reason, codeSuggestion: reason === 'SEO code suggestion; human PR required', stuckSubmissionId });
+    const alerted = await notify({reason,codeSuggestion:reason === 'SEO code suggestion; human PR required',stuckSubmissionId,
+      cliFailure:error?.cliFailure,observedBlogs:error?.contentCount ?? notifications.observedBlogs ?? null});
     if (!alerted) logLine(log, 'alert-failed');
+    terminal('failure');
     throw new Error(`runner failed: ${job}/${target}/${slot}`);
   } finally {
+    if (notifications.topicSupplyIncident) {
+      const alerted = await notify({topicSupplyIncident:notifications.topicSupplyIncident});
+      if (!alerted) logLine(log,'topic-supply-alert-failed');
+    }
     for (const exhaustedLabel of notifications.backfillExhausted ?? []) {
-      const alerted = await alertFailure({ webhook: process.env.SLACK_WEBHOOK_URL, job, target, slot, exhaustedLabel });
+      const alerted = await notify({exhaustedLabel});
       logLine(log, alerted ? 'backfill-exhausted-alerted' : 'backfill-exhausted-alert-skipped', { label: exhaustedLabel });
     }
     if (notifications.codeSuggestion) {
-      const alerted = await alertFailure({ webhook: process.env.SLACK_WEBHOOK_URL, job, target, slot, codeSuggestion: true });
+      const alerted = await notify({codeSuggestion:true});
       logLine(log, alerted ? 'seo-code-suggestion-notified' : 'seo-code-suggestion-alert-failed');
     }
     if (notifications.fallbackJudge) {
       // D4: a fallback-approved publish is reported through the same webhook
       // path as the runner's other alerts; it never blocks the publication.
-      const alerted = await alertFailure({ webhook: process.env.SLACK_WEBHOOK_URL, job, target, slot, fallbackJudge: notifications.fallbackJudge });
+      const alerted = await notify({fallbackJudge:notifications.fallbackJudge});
       logLine(log, alerted ? 'fallback-judge-notified' : 'fallback-judge-alert-failed', { model: notifications.fallbackJudge });
     }
   }

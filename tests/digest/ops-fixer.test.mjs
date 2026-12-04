@@ -7,7 +7,7 @@ import os from 'node:os';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ALLOWLIST, classify, planPass, unitFor } from '../../ops/ops-fixer/policy.mjs';
+import { ALLOWLIST, ESCALATE, classify, planPass, unitFor } from '../../ops/ops-fixer/policy.mjs';
 import { runPass, readHistory, readRuns } from '../../ops/ops-fixer/fixer.mjs';
 import { buildModel, slackMessage } from '../../ops/weekly-digest/lib/digest.mjs';
 import { renderHtml } from '../../ops/weekly-digest/lib/render.mjs';
@@ -24,6 +24,19 @@ const failed = (job, error, { at = '2026-10-26T11:00:00.000Z', target = 'product
   file: `${job}-${target}-${slot}.jsonl`, job, target, slot, startedAt: at, outcome: 'failure', error,
 });
 const pass = (overrides = {}) => planPass({ runs: [], history: [], now: NOW, enabledJobs: ALL_JOBS, ...overrides });
+
+test('unavailable gate models escalate once for configuration repair, never rerun', () => {
+  const code = 'gate-model-unavailable';
+  assert.ok(ESCALATE.has(code));
+  assert.equal(Object.hasOwn(ALLOWLIST, code), false);
+  assert.deepEqual(classify(code, 'weekly-blog'), { decision: 'escalate' });
+  const run = failed('weekly-blog', code);
+  const plan = pass({ runs: [run] });
+  assert.equal(plan.act, null);
+  assert.equal(plan.records.length, 1);
+  assert.equal(plan.records[0].decision, 'escalated');
+  assert.deepEqual(pass({ runs: [run], history: plan.records }), { records: [], act: null });
+});
 
 test('DB connect timeout keeps the transient rerun action and its daily/weekly caps', () => {
   const code = 'cli-db-connect-timeout';

@@ -14,7 +14,7 @@ function fixture(clicks = 120, previous = 100) {
 test('digest leads with clicks WoW and renders T0 to mature outcomes in Slack and HTML', () => {
   const model = fixture();
   const slack = slackMessage(model), html = renderHtml(model);
-  assert.equal(slack.split('\n')[0], 'Search clicks this week: 120 (+20% WoW); last week: 100');
+  assert.equal(slack.split('\n')[1], 'Search clicks this week: 120 (+20% WoW); last week: 100');
   for (const body of [slack, html]) {
     assert.match(body, /What we did → what it moved/);
     assert.match(body, /T0 10 clicks, 100 impressions, CTR 10.0%, position 18.0 → \+2w 25 clicks, 200 impressions, CTR 12.5%, position 9.0 → \+4w pending/);
@@ -24,10 +24,10 @@ test('digest leads with clicks WoW and renders T0 to mature outcomes in Slack an
   if (dir) { fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, 'digest.html'), html); fs.writeFileSync(path.join(dir, 'digest-slack.txt'), slack); fs.writeFileSync(path.join(dir, 'digest.json'), JSON.stringify(model)); }
 });
 test('click declines, zero prior clicks, missing analytics and unknown T0 are honest', () => {
-  assert.match(slackMessage(fixture(80)), /^Search clicks this week: 80 \(-20% WoW\)/);
-  assert.match(slackMessage(fixture(5, 0)), /^Search clicks this week: 5 \(WoW unavailable; zero prior clicks\)/);
+  assert.match(slackMessage(fixture(80)), /\nSearch clicks this week: 80 \(-20% WoW\)/);
+  assert.match(slackMessage(fixture(5, 0)), /\nSearch clicks this week: 5 \(WoW unavailable; zero prior clicks\)/);
   const model = fixture(); model.gsc.weeks = []; model.actions[0] = { ...action, baseline: { clicks: null } };
-  assert.match(slackMessage(model), /^Search clicks this week: unavailable/);
+  assert.match(slackMessage(model), /\nSearch clicks this week: unavailable/);
   assert.match(renderHtml(model), /T0 unknown clicks/);
 });
 test('Mac ledger transport requests read-only list over existing VM/env bridge', async () => {

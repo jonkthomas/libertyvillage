@@ -269,7 +269,7 @@ test('B3 fallback-judged publish records the fallback judge in the receipt and r
     // fallback model — the shape runGate returns when the primary is
     // unavailable and GATE_MODEL_FALLBACKS[0] judges. The success receipt must
     // make the fallback approval visible (eval P1 + doomsday D4).
-    const out = await gate(db, site, id, undefined, { review: async ({ contentSha }) => ({ overall: 8.5, findings: [], model: GATE_MODEL_FALLBACKS[0], commit_sha: contentSha }) });
+    const out = await gate(db, site, id, undefined, { review: async ({ contentSha }) => ({ overall: 8.5, findings: [], model: GATE_MODEL_FALLBACKS[0], judgedByFallback: true, commit_sha: contentSha }) });
     assert.equal(out.exitCode, 0, JSON.stringify(out.result));
     assert.equal(out.result.state, 'published');
     assert.equal(out.result.model, GATE_MODEL_FALLBACKS[0]);

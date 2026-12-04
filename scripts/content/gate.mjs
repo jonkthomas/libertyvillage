@@ -3,10 +3,10 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { candidateDigest, registry } from './canonical.mjs';
-import { MEDIA_PATH_PATTERN } from './images.mjs';
+import { MEDIA_PATH_PATTERN, trackedBlob } from './images.mjs';
 import {
   addRepairRound, ClaimError, claimSubmission, ConflictError, getSubmission, publishSubmission, recordRound,
-  rejectSubmission, releaseClaim, renewClaim, StateError,
+  rejectSubmission, releaseClaim, renewClaim, StateError, markPrepared, closeHeld,
 } from './store.mjs';
 import { buildReviewDocument, blobSha1 } from './review-document.mjs';
 import { lensesFor } from './lenses.mjs';
@@ -15,7 +15,8 @@ import { describeRowContract } from './repair-rules.mjs';
 import { actorFor, blogDraftBindingErrors, checkKindPolicy, KIND_RULES, liveContext, policyDeps, recheckImages, sourceRefFor } from './submit.mjs';
 import { notifyFailure, propagate } from './deploy.mjs';
 import { formatGateError, postSlack } from './notify.mjs';
-import { lintPost } from '../blog-lint.mjs';
+import { lintPost, resolveLintMode } from '../blog-lint.mjs';
+import { voiceBlocking } from '../lib/lv-voice-lint.mjs';
 import { trimEvidence } from '../automation/news-preflight.mjs';
 
 import { BLOCKING_SEVERITIES, GATE_MODEL, MAX_REPAIRS } from '../automation/constants.mjs';
@@ -25,6 +26,89 @@ import { buildRecordRepairPlan } from '../automation/record-repair.mjs';
 import { evaluateRepairProgress } from '../automation/recovery.mjs';
 import { cutFindingPaths } from './review-document.mjs';
 import { fileOf } from './repair-rules.mjs';
+import { buildSourcePack, canonicalJson, verifySourcePack } from '../automation/blog-source-pack.mjs';
+import { BLOG_SOURCE_PACK_MAX_AGE_MS, submitContent } from './submit.mjs';
+import { checkTopicGroundability } from '../automation/topic-queue.mjs';
+
+// Approval binds the policy actually executed, including the review prompt/lenses.
+export function heldPolicyIdentity() {
+  const files = ['./gate.mjs', './submit.mjs', './validate.mjs', './lenses.mjs', './review-document.mjs', './images.mjs', './canonical.mjs', './repair-adapter.mjs', './repair-rules.mjs',
+    '../blog-lint.mjs', '../lib/lv-voice-lint.mjs', '../lib/referenced-businesses.mjs', '../automation/blog-source-pack.mjs', '../automation/topic-queue.mjs',
+    '../automation/policy.mjs', '../automation/preflight.mjs', '../automation/record-rules.mjs', '../automation/record-repair.mjs', '../automation/recovery.mjs',
+    '../automation/review-agent.mjs', '../automation/constants.mjs'];
+  return createHash('sha256').update(files.map((file) => fs.readFileSync(new URL(file, import.meta.url), 'utf8')).join('\n'))
+    .update(JSON.stringify({ lintMode: resolveLintMode(process.env), voiceBlocking: voiceBlocking(process.env) })).digest('hex');
+}
+
+async function heldImages(db, items, checkout, target) {
+  const images = {};
+  for (const item of items) for (const field of registry[item.dataset].imageFields) {
+    const image = item.payload[field];
+    if (!image) continue;
+    if (image.startsWith('/media/')) {
+      const asset = (await db.query('select sha256,bytes from content.assets where path=$1 for share', [image])).rows[0];
+      if (!asset || createHash('sha256').update(asset.bytes).digest('hex') !== asset.sha256) throw new StateError('held image changed');
+      images[image] = asset.sha256;
+    } else {
+      const blob = trackedBlob(checkout, sourceRefFor(target), `public${image}`);
+      if (!blob) throw new StateError('held image missing');
+      images[image] = blob;
+    }
+  }
+  return images;
+}
+
+export async function prepareContent(db, opts, runtime = {}) {
+  if (opts.now) throw new StateError('held clock is runner-owned');
+  if (opts.kind && opts.kind !== 'blog') throw new StateError('held work requires blog kind');
+  let id = opts.submission && Number(opts.submission);
+  if (!id) {
+    const submitted = await submitContent(db, { ...opts, kind: 'blog', hold: {
+      releaseAt: new Date(opts.releaseAt).toISOString(), weekStart: opts.weekStart,
+      slotNumber: Number(opts.slotNumber), token: opts.token,
+    } }, { env: runtime.env, clock: runtime.deps?.clock, checkout: runtime.checkout });
+    id = submitted.result.submissionId;
+    runtime.deps?.onPhase?.('held:inserted');
+    if (!id) return submitted;
+  }
+  return gateContent(db, { ...opts, submission: id }, { ...runtime, mode: 'prepare' });
+}
+
+export async function releaseContent(db, opts, runtime = {}) {
+  if (opts.now) throw new StateError('held clock is runner-owned');
+  return gateContent(db, opts, { ...runtime, mode: 'release' });
+}
+
+// Recapture first-party evidence from current LOCAL/target DB records. Capture
+// time changes; immutable attempt/source identity does not. Never extend the TTL.
+async function validateHeld(db, submission, candidates, { checkout, now, release }) {
+  const live = await liveContext(db);
+  try {
+    const original = submission.context?.sourcePack?.pack;
+    if (!original || createHash('sha256').update(canonicalJson(original)).digest('hex') !== submission.context.sourcePack.sha256) throw new StateError('held original source changed');
+    const ground = checkTopicGroundability({ title: original?.topic, kind: 'blog', businesses: live.live.businesses,
+      livePosts: live.live.posts, services: live.live.services, guides: live.live.topics });
+    if (!ground.ok) throw new StateError(`held intent no longer eligible: ${ground.reason}`);
+    const fresh = release ? buildSourcePack({ topic: original?.topic, reserve: original?.reserve,
+      businesses: live.live.businesses, posts: live.live.posts, services: live.live.services, topics: live.live.topics,
+      images: original?.internal?.images, now }).pack : original;
+    if (!fresh || fresh.fingerprint !== original?.fingerprint) throw new StateError('held source changed');
+    const inventory = Object.fromEntries([['posts', 'postSlugs'], ['services', 'serviceSlugs'], ['topics', 'topicSlugs']]
+      .map(([name, field]) => [name, fresh.internal[field].map((slug) => ({ slug }))]));
+    const verified = verifySourcePack(fresh, { businesses: live.live.businesses, ...inventory, now, maxAgeMs: BLOG_SOURCE_PACK_MAX_AGE_MS });
+    const scheduled = release ? now : new Date(submission.release_at);
+    const policy = checkKindPolicy({ kind: 'blog', items: candidates, ctx: { ...submission.context, now: scheduled.toISOString() }, live: live.live,
+      deps: policyDeps({ kind: 'blog', context: { root: live.root }, checkout }) });
+    const errors = [...verified.errors, ...policy.errors,
+      ...candidates.flatMap((item) => blogDraftBindingErrors(item.payload, fresh, { live: live.live, now: scheduled, checkImage: false, requireRealDate: true })),
+      ...await recheckImages({ db, kind: 'blog', items: candidates, checkout, sourceRef: sourceRefFor(submission.target) })];
+    const images = await heldImages(db, candidates, checkout, submission.target);
+    if (release && canonicalJson(images) !== canonicalJson(submission.prepared_identity?.images)) errors.push('held image changed');
+    if (errors.length) throw new StateError(`held revalidation failed: ${errors.slice(0, 5).join('; ')}`);
+    return { images, sourceFingerprint: fresh.fingerprint, capturedAt: fresh.generatedAt,
+      sourceSha256: createHash('sha256').update(canonicalJson(fresh)).digest('hex') };
+  } finally { live.cleanup(); }
+}
 
 // Automated kinds map to themselves; operator `manual` edits use the seo policy;
 // Refresh has the same review/repair limits as blog, with one dataset file.
@@ -160,7 +244,7 @@ export function blogPackEvidence(context) {
 // Every round and every repair must stay bound to the verified pack stored at submit.
 // Fail closed: a blog that claims a pack (sourcePack facts or a cadence key) but has
 // no stored full pack cannot be checked, so it is refused rather than skipped.
-function packBindingErrors(kind, context, items, live, idempotencyKey) {
+function packBindingErrors(kind, context, items, live, idempotencyKey, releaseAt) {
   if (kind !== 'blog') return [];
   const posts = items.filter((item) => item.dataset === 'posts');
   const pack = context?.sourcePack?.pack;
@@ -168,7 +252,7 @@ function packBindingErrors(kind, context, items, live, idempotencyKey) {
     if (!context?.sourcePack && !String(idempotencyKey ?? '').startsWith('cadence:')) return [];
     return posts.map((item) => `data/posts.json: ${item.key}: blog draft is not bound to its source pack: missing-stored-pack`);
   }
-  return posts.flatMap((item) => blogDraftBindingErrors(item.payload, pack, { live, now: new Date(), checkImage: false }).map((error) => `data/posts.json: ${item.key}: ${error}`));
+  return posts.flatMap((item) => blogDraftBindingErrors(item.payload, pack, { live, now: new Date(releaseAt ?? Date.now()), checkImage: false, requireRealDate: Boolean(releaseAt) }).map((error) => `data/posts.json: ${item.key}: ${error}`));
 }
 
 // Roundup v2 gate/fixer evidence (docs/specs/weekly-roundup-v2.md §9.4): the
@@ -321,7 +405,7 @@ const loadReviewAgent = () => import('../automation/review-agent.mjs');
 
 // opts: {submission, script, actor, owner}; runtime: {env, deps:{review, fix, fetchImpl, now, wait,
 // onPhase, smoke, renewClaim, heartbeatMs}, checkout}. Returns {result, exitCode}.
-export async function gateContent(db, opts, { env = process.env, deps = {}, checkout = process.cwd() } = {}) {
+export async function gateContent(db, opts, { env = process.env, deps = {}, checkout = process.cwd(), mode = 'gate' } = {}) {
   const id = Number(opts.submission);
   if (!Number.isInteger(id) || id <= 0) throw new Error('--submission required');
   const actor = actorFor(opts, env);
@@ -330,6 +414,18 @@ export async function gateContent(db, opts, { env = process.env, deps = {}, chec
   const onPhase = deps.onPhase ?? (() => {});
   const slack = (text) => postSlack({ webhookUrl: env.SLACK_WEBHOOK_URL, text, fetchImpl: deps.fetchImpl ?? globalThis.fetch });
   const rt = { slack, onPhase };
+  const initial = (await getSubmission(db, id)).submission;
+  if (initial.target !== db.target) throw new StateError('target mismatch');
+  const now = new Date((deps.clock ?? Date.now)());
+  if (['preparing', 'prepared'].includes(initial.state) && new Date(initial.release_at).toISOString().slice(0, 10) < now.toISOString().slice(0, 10)) {
+    return { result: await closeHeld(db, { submissionId: id, target: db.target, actor, reason: 'held-expired' }), exitCode: 2 };
+  }
+  if (['preparing', 'prepared'].includes(initial.state) && mode === 'gate') throw new StateError('held submission requires prepare/release');
+  if (mode !== 'gate' && !initial.held_binding) throw new StateError('held submission required');
+  if (mode === 'release' && initial.state === 'preparing') throw new StateError('held submission not prepared');
+  rt.mode = mode;
+  rt.cadenceToken = opts.token;
+  rt.policyIdentity = heldPolicyIdentity();
 
   let token;
   try {
@@ -377,7 +473,23 @@ async function drive({ db, id, token, actor, script, env, deps, checkout, rt }) 
   for (;;) {
     let state = await getSubmission(db, id);
     const { submission } = state;
-    if (submission.state === 'published') return publishTail({ db, id, token, actor, env, deps });
+    if (submission.state === 'published') return publishTail({ db, id, token, actor, env, deps, previouslyNotified: Boolean(submission.notified_at) });
+    if (submission.state === 'prepared') {
+      if (rt.mode === 'prepare') return { result: { submissionId: id, state: 'prepared', releaseAt: submission.release_at }, exitCode: 0 };
+      if (rt.mode !== 'release') throw new StateError('held release required');
+      rt.onPhase('held:pre-commit');
+      await publishSubmission(db, id, token, { heldRelease: { token: rt.cadenceToken, clock: deps.clock, policyIdentity: rt.policyIdentity,
+        validate: async (client, locked, vector, now) => {
+          const txDb = { ...db, query: (sql, params) => client.query(sql, params), tx: (fn) => fn(client) };
+          const current = await getSubmission(txDb, id);
+          const candidates = current.rounds.find((round) => round.round === locked.round).items.map((item) => ({ ...item, op: 'insert' }));
+          if (candidateDigest(vector) !== locked.prepared_identity.candidateDigest) throw new StateError('held candidate changed');
+          return { ...await validateHeld(txDb, locked, candidates, { checkout, now, release: true }),
+            policyIdentity: rt.policyIdentity, candidateDigest: locked.prepared_identity.candidateDigest };
+        } } });
+      rt.onPhase('publishSubmission');
+      continue;
+    }
     if (['rejected', 'blocked', 'error', 'compensated'].includes(submission.state)) {
       const notified = submission.notified_at ? true : await notifyFailure(db, { submission, rounds: state.rounds, token, rt });
       return { result: closed(state, { notified }), exitCode: submission.state === 'error' ? 1 : 2 };
@@ -399,7 +511,7 @@ async function drive({ db, id, token, actor, script, env, deps, checkout, rt }) 
         // g1 deterministic
         const policy = checkKindPolicy({ kind, items: candidates, ctx: context, live: live.live, deps: policyDeps({ kind, context: { root: live.root }, checkout }) });
         const imageErrors = await recheckImages({ db, kind, items: candidates, checkout, sourceRef: sourceRefFor(submission.target) });
-        const errors = [...policy.errors, ...imageErrors, ...packBindingErrors(kind, context, candidates, live.live, submission.idempotency_key)];
+        const errors = [...policy.errors, ...imageErrors, ...packBindingErrors(kind, context, candidates, live.live, submission.idempotency_key, submission.release_at)];
         // g2 document
         const bases = await basePayloads(db, state.items);
         let doc;
@@ -440,7 +552,8 @@ async function drive({ db, id, token, actor, script, env, deps, checkout, rt }) 
         decision = decided.decision;
         await recordRound(db, id, token, {
           round: n, contentSha: doc.contentSha, candidateDigest: digest, verdict, overall: decided.overall,
-          passed: decided.passed, blockingCount: decided.blockingCount, lint: null, decision, scripted: Boolean(script),
+          passed: decided.passed, blockingCount: decided.blockingCount,
+          lint: submission.held_binding ? { heldPolicyIdentity: rt.policyIdentity, images: await heldImages(db, candidates, checkout, submission.target) } : null, decision, scripted: Boolean(script),
         });
         rt.onPhase(`recordRound:${decision === 'go' || decision === 'repair' ? decision : 'terminal'}`);
         if (DECISION_STATE[decision]) continue;
@@ -449,6 +562,16 @@ async function drive({ db, id, token, actor, script, env, deps, checkout, rt }) 
       await renew(db, id, token);
 
       if (decision === 'go') {
+        if (submission.state === 'preparing') {
+          if (rt.mode !== 'prepare') throw new StateError('held prepare required');
+          const approved = (await getSubmission(db, id)).rounds.find((round) => round.round === n);
+          if (approved.lint?.heldPolicyIdentity !== rt.policyIdentity) throw new StateError('held review policy changed');
+          const { images } = await validateHeld(db, submission, candidates, { checkout, now: new Date((deps.clock ?? Date.now)()), release: false });
+          if (canonicalJson(images) !== canonicalJson(approved.lint.images)) throw new StateError('held image changed');
+          await markPrepared(db, id, token, { policyIdentity: rt.policyIdentity, images });
+          rt.onPhase('held:prepared');
+          continue;
+        }
         try {
           await publishSubmission(db, id, token, { actor });
         } catch (error) {
@@ -472,7 +595,7 @@ async function drive({ db, id, token, actor, script, env, deps, checkout, rt }) 
       const validate = (plan) => {
         const check = validateRows(plan);
         if (!check.ok) return check;
-        const unbound = packBindingErrors(kind, context, check.repaired, live.live, submission.idempotency_key);
+        const unbound = packBindingErrors(kind, context, check.repaired, live.live, submission.idempotency_key, submission.release_at);
         return unbound.length ? { ok: false, errors: unbound, repaired: [] } : check;
       };
       // Pass the pack to the fixer and include its cited live business records
@@ -517,7 +640,7 @@ async function drive({ db, id, token, actor, script, env, deps, checkout, rt }) 
   }
 }
 
-async function publishTail({ db, id, token, actor, env, deps }) {
+async function publishTail({ db, id, token, actor, env, deps, previouslyNotified }) {
   const propagation = await propagate(db, { submissionId: id, token, actor, env, deps });
   const refreshed = await getSubmission(db, id);
   if (refreshed.submission.state === 'published') {
@@ -534,10 +657,12 @@ async function publishTail({ db, id, token, actor, env, deps }) {
     result: {
       submissionId: id, state: refreshed.submission.state, decision: refreshed.submission.decision,
       overall: last?.overall == null ? null : Number(last.overall), repairs: refreshed.submission.repairs,
-      // Success receipts record who judged, exactly like closed() does; D4: a
-      // fallback-approved publish is visible in the receipt (model != GATE_MODEL).
+      // Provenance belongs to judging time; a retired primary is not a fallback.
+      // Keep it on every receipt, but request the runner notice only on the
+      // first successful notification, not when an operator re-gates a publish.
       model: typeof last?.verdict?.model === 'string' ? last.verdict.model : null,
-      ...(typeof last?.verdict?.model === 'string' && last.verdict.model !== GATE_MODEL ? { judgedByFallback: true } : {}),
+      ...(last?.verdict?.judgedByFallback === true ? { judgedByFallback: true,
+        ...(!previouslyNotified && propagation.exitCode === 0 && propagation.notified ? { fallbackJudgeNotice: true } : {}) } : {}),
       liveSeq: refreshed.submission.live_seq == null ? null : Number(refreshed.submission.live_seq), published,
       deploy: propagation.deploy, smoke: propagation.smoke, notified: propagation.notified,
       ...(propagation.compensation ? { compensation: propagation.compensation } : {}),

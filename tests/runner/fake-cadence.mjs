@@ -241,6 +241,7 @@ export function createWorld({ now = WED, queue = [TOPICS.happy, TOPICS.coffee, T
     const f = flags(args);
     const ok = (value, code = 0) => ({ code, stdout: `${JSON.stringify(value)}\n` });
     if (command === 'cadence') return ok(cadence(maybeSub, f));
+    if (command === 'held-expire') return ok([]);
     if (command === 'lookup') {
       const found = [...world.submissions.values()].find((sub) => sub.key === f['idempotency-key']);
       return ok(found ? { submissionId: found.id, kind: found.kind, state: found.state } : { submissionId: null });

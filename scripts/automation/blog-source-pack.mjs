@@ -207,12 +207,12 @@ export function checkRefreshAgainstOriginal(post, original, { businesses = [], p
   return errors;
 }
 
-export function checkDraftAgainstPack(post, pack, { businesses, posts = [], services = [], topics = [], imagePaths = [], now, requireRealDate = false } = {}) {
+export function checkDraftAgainstPack(post, pack, { businesses, posts = [], services = [], topics = [], imagePaths = [], now, publicationAt = now, requireRealDate = false } = {}) {
   const errors = [...verifySourcePack(pack, { businesses, posts, services, topics, now }).errors];
   if (!post || typeof post !== 'object') return { ok: false, errors: [...errors, 'missing-draft'] };
   errors.push(...validateRecord('posts', post.slug, post).errors.map((error) => `storage:${error}`));
-  if (requireRealDate && now) {
-    const day = new Date(now).toISOString().slice(0, 10);
+  if (requireRealDate && publicationAt) {
+    const day = new Date(publicationAt).toISOString().slice(0, 10);
     if (post.publishedAt !== day || post.updatedAt !== day) errors.push('draft-must-use-real-publish-date');
   }
   const packed = new Set(array(pack?.sources).map((source) => source.id));

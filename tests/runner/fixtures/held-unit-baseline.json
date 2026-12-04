@@ -1,0 +1,9 @@
+{
+  "source": "5d0e627940b012ede94b0613b8a07acb892e643c",
+  "files": {
+    "lv-runner-weekly-blog.timer": "[Unit]\nDescription=Weekly blog UTC schedule\n\n[Timer]\nOnCalendar=Sun,Wed *-*-* 11:00:00 UTC\nPersistent=true\nUnit=lv-runner@weekly-blog:production:scheduled.service\n\n[Install]\nWantedBy=timers.target\n",
+    "lv-runner-news.timer": "[Unit]\nDescription=News UTC schedule\n\n[Timer]\nOnCalendar=*-*-* 12:17:00 UTC\nPersistent=true\nUnit=lv-runner@news:production:scheduled.service\n\n[Install]\nWantedBy=timers.target\n",
+    "lv-runner-seo-improvements.timer": "[Unit]\nDescription=Refresh loop (2 weakest posts) UTC schedule\n\n[Timer]\nOnCalendar=Tue *-*-* 04:23:00 UTC\nPersistent=true\nUnit=lv-runner@seo-improvements:production:scheduled.service\n\n[Install]\nWantedBy=timers.target\n",
+    "lv-runner@.service": "[Unit]\nDescription=Liberty Village content runner %i\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=oneshot\nExecStart=/usr/local/libexec/lv-runner-service %i\nTimeoutStartSec=3h\nUMask=0077\nPrivateTmp=yes\n"
+  }
+}

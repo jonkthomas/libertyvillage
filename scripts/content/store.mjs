@@ -57,15 +57,25 @@ export async function resolveAssets(db, assets) {
   return Promise.all(assets.map(async ({ sha256 }) => ({ sha256, path: one(await db.query('select path from content.assets where sha256=$1', [sha256]))?.path ?? null })));
 }
 export async function createSubmission(db, input) {
-  const { kind, target, actor, idempotencyKey, baseSnapshotId = null, context = null, items, assets = [], discoverySeen = [] } = input;
+  const { kind, target, actor, idempotencyKey, baseSnapshotId = null, context = null, items, assets = [], discoverySeen = [], hold = null } = input;
   if (target !== db.target) throw new ValidationError('target mismatch');
   if (!idempotencyKey || !actor) throw new ValidationError('actor and idempotency key required');
   if (!['seed', 'business', 'blog', 'blog-live', 'news', 'roundup', 'seo', 'topic-discovery', 'manual', 'refresh'].includes(kind)) throw new ValidationError('invalid kind');
   checkItems(items);
-  const requestSha = hash('sha256', JSON.stringify({ kind, target, actor, baseSnapshotId, context, items, assets: assets.map((a) => ({ sha256: a.sha256, path: a.path })), discoverySeen }));
+  const requestSha = hash('sha256', JSON.stringify({ kind, target, actor, baseSnapshotId, context, items, assets: assets.map((a) => ({ sha256: a.sha256, path: a.path })), discoverySeen,
+    ...(hold ? { hold: { releaseAt: hold.releaseAt, weekStart: hold.weekStart, slotNumber: hold.slotNumber } } : {}) }));
   return db.tx(async (c) => {
-    const inserted = one(await c.query(`insert into content.submissions(kind,target,actor,idempotency_key,request_sha256,base_snapshot_id,context,state)
-      values($1,$2,$3,$4,$5,$6,$7::json,'open') on conflict(idempotency_key) do nothing returning id`, [kind, target, actor, idempotencyKey, requestSha, baseSnapshotId, context && JSON.stringify(context)]));
+    const prior = one(await c.query('select id from content.submissions where idempotency_key=$1', [idempotencyKey]));
+    if (hold && !prior) {
+      if (kind !== 'blog' || items.length !== 1 || items[0].dataset !== 'posts' || items[0].expectedLiveRev != null) throw new ValidationError('held work requires one new blog');
+      await lockDatasets(c, ['posts']);
+      const { admitHeld } = await import('./cadence.mjs');
+      await admitHeld(c, db, { ...hold, idempotencyKey, context });
+    }
+    const inserted = one(await c.query(`insert into content.submissions(kind,target,actor,idempotency_key,request_sha256,base_snapshot_id,context,state,release_at,held_binding)
+      values($1,$2,$3,$4,$5,$6,$7::json,$8,$9,$10::jsonb) on conflict(idempotency_key) do nothing returning id`,
+    [kind, target, actor, idempotencyKey, requestSha, baseSnapshotId, context && JSON.stringify(context), hold ? 'preparing' : 'open', hold?.releaseAt ?? null,
+      hold ? JSON.stringify({ weekStart: hold.weekStart, slotNumber: hold.slotNumber }) : null]));
     if (!inserted) {
       const old = one(await c.query('select id,request_sha256 from content.submissions where idempotency_key=$1', [idempotencyKey]));
       if (old.request_sha256 !== requestSha) throw new StateError('idempotency-mismatch');
@@ -75,6 +85,10 @@ export async function createSubmission(db, input) {
       return { submissionId: n(old.id), existing: true, items: oldItems, discoverySeenAdded: 0 };
     }
     const id = n(inserted.id);
+    if (hold) {
+      await c.query('update content.cadence_attempts set submission_id=$2,updated_at=now() where idempotency_key=$1', [idempotencyKey, id]);
+      await c.query("update content.cadence_slots set submission_id=$5,state='submitted' where target=$1 and week_start_utc=$2 and lane='content' and slot_number=$3 and claim_token=$4", [target, hold.weekStart, hold.slotNumber, hold.token, id]);
+    }
     const sorted = [...items].sort((a, b) => `${a.dataset}\t${a.key}`.localeCompare(`${b.dataset}\t${b.key}`));
     for (const i of sorted) await c.query('insert into content.entries(dataset,key) values($1,$2) on conflict(dataset,key) do nothing', [i.dataset, i.key]);
     const created = [];
@@ -128,7 +142,7 @@ export async function getSubmission(db, id) {
 }
 export async function recordRound(db, id, token, input) {
   return db.tx(async (c) => {
-    const s = await lockedClaim(c, id, token, ['open', 'gating']);
+    const s = await lockedClaim(c, id, token, ['open', 'gating', 'preparing']);
     if (s.round !== input.round) throw new StateError('round-mismatch');
     if (one(await c.query('select 1 from content.gate_rounds where submission_id=$1 and round=$2', [id, input.round]))) throw new StateError('round-recorded');
     const vector = rows(await c.query('select * from content.round_items where submission_id=$1 and round=$2', [id, input.round]));
@@ -136,14 +150,16 @@ export async function recordRound(db, id, token, input) {
     await c.query(`insert into content.gate_rounds(submission_id,round,candidate_digest,content_sha,verdict,overall,passed,blocking_count,lint,decision,scripted)
       values($1,$2,$3,$4,$5::json,$6,$7,$8,$9::json,$10,$11)`, [id, input.round, input.candidateDigest, input.contentSha, input.verdict == null ? null : JSON.stringify(input.verdict), input.overall ?? null, input.passed, input.blockingCount ?? 0, input.lint == null ? null : JSON.stringify(input.lint), input.decision, input.scripted ?? false]);
     const terminal = ['validation', 'lint'].includes(input.decision) ? 'rejected' : ['unrepairable', 'exhausted', 'not-converging', 'block'].includes(input.decision) ? 'blocked' : null;
-    await c.query('update content.submissions set state=$2,decision=$3,closed_at=case when $4 then now() else closed_at end where id=$1', [id, terminal ?? 'gating', input.decision, !!terminal]);
+    const next = terminal ?? (s.state === 'preparing' ? 'preparing' : 'gating');
+    await c.query('update content.submissions set state=$2,decision=$3,closed_at=case when $4 then now() else closed_at end where id=$1', [id, next, input.decision, !!terminal]);
+    if (terminal && s.held_binding) await (await import('./cadence.mjs')).terminalizeHeld(c, s, terminal);
     if (terminal) await c.query("update content.discovery_seen set outcome='rejected',outcome_submission_id=$1 where outcome='seen' and name_key in (select name_key from content.discovery_seen where outcome_submission_id=$1)", [id]);
-    return { state: terminal ?? 'gating', decision: input.decision };
+    return { state: next, decision: input.decision };
   });
 }
 export async function addRepairRound(db, id, token, { fromRound, repairs }) {
   return db.tx(async (c) => {
-    const s = await lockedClaim(c, id, token, ['gating']);
+    const s = await lockedClaim(c, id, token, ['gating', 'preparing']);
     if (s.round !== fromRound || one(await c.query('select decision from content.gate_rounds where submission_id=$1 and round=$2', [id, fromRound]))?.decision !== 'repair') throw new StateError('repair not allowed');
     if (one(await c.query('select 1 from content.round_items where submission_id=$1 and round=$2', [id, fromRound + 1]))) throw new StateError('round-exists');
     const prev = rows(await c.query('select * from content.round_items where submission_id=$1 and round=$2 order by dataset,key', [id, fromRound]));
@@ -168,14 +184,39 @@ export async function addRepairRound(db, id, token, { fromRound, repairs }) {
     return { round: fromRound + 1, items: next };
   });
 }
-export async function publishSubmission(db, id, token) {
+export async function markPrepared(db, id, token, { policyIdentity, images }) {
   return db.tx(async (c) => {
-    const s = await lockedClaim(c, id, token, ['gating', 'published']);
+    const s = await lockedClaim(c, id, token, ['preparing', 'prepared']);
+    if (s.state === 'prepared') return { state: 'prepared', existing: true };
+    const gate = one(await c.query('select * from content.gate_rounds where submission_id=$1 and round=$2', [id, s.round]));
+    const vector = rows(await c.query('select * from content.round_items where submission_id=$1 and round=$2', [id, s.round]));
+    if (!gate?.passed || gate.decision !== 'go' || Number(gate.overall) < 8 || gate.blocking_count !== 0 || gate.candidate_digest !== candidateDigest(vector) || !policyIdentity || gate.lint?.heldPolicyIdentity !== policyIdentity) throw new StateError('gate-not-current');
+    const identity = { policyIdentity, round: s.round, candidateDigest: gate.candidate_digest, contentSha: gate.content_sha, images };
+    await c.query("update content.submissions set state='prepared',prepared_at=now(),prepared_identity=$2::jsonb where id=$1", [id, JSON.stringify(identity)]);
+    return { state: 'prepared', existing: false };
+  });
+}
+export async function publishSubmission(db, id, token, { heldRelease } = {}) {
+  return db.tx(async (c) => {
+    const s = await lockedClaim(c, id, token, heldRelease ? ['prepared', 'published'] : ['gating', 'published']);
     if (s.state === 'published') return { liveSeq: n(s.live_seq), published: [], existing: true };
     const gate = one(await c.query('select * from content.gate_rounds where submission_id=$1 and round=$2', [id, s.round]));
     const vector = rows(await c.query('select * from content.round_items where submission_id=$1 and round=$2', [id, s.round]));
     if (!gate?.passed || gate.decision !== 'go' || gate.candidate_digest !== candidateDigest(vector)) throw new StateError('gate-not-current');
-    await lockDatasets(c, vector.map((v) => v.dataset));
+    // Held revalidation reads directory claims and referenced page inventories.
+    // Use their existing publication locks too, so those facts cannot change
+    // between the final check and this transaction's visibility commit.
+    await lockDatasets(c, s.held_binding ? ['businesses', 'posts', 'services', 'topics'] : vector.map((v) => v.dataset));
+    if (s.held_binding) {
+      if (!heldRelease || typeof heldRelease.validate !== 'function') throw new StateError('held release required');
+      const now = new Date((heldRelease.clock ?? Date.now)());
+      await (await import('./cadence.mjs')).fenceHeldRelease(c, db, s, { ...heldRelease, now });
+      if (s.prepared_identity?.candidateDigest !== gate.candidate_digest || s.prepared_identity?.round !== s.round || s.prepared_identity?.contentSha !== gate.content_sha ||
+        s.prepared_identity?.policyIdentity !== heldRelease.policyIdentity || Number(gate.overall) < 8 || gate.blocking_count !== 0) throw new StateError('held approval changed');
+      const receipt = await heldRelease.validate(c, s, vector, now);
+      if (receipt?.sourceFingerprint !== s.context.sourcePack.fingerprint || !receipt.capturedAt) throw new StateError('held fresh evidence receipt missing');
+      await c.query('update content.submissions set held_release_receipt=$2::jsonb where id=$1', [id, JSON.stringify(receipt)]);
+    }
     const published = [];
     for (const v of vector.sort((a,b) => `${a.dataset}\t${a.key}`.localeCompare(`${b.dataset}\t${b.key}`))) {
       const e = one(await c.query('select * from content.entries where dataset=$1 and key=$2 for update', [v.dataset, v.key]));
@@ -199,7 +240,22 @@ export async function publishSubmission(db, id, token) {
 }
 export async function rejectSubmission(db, id, token, { state, decision }) {
   if (!['rejected', 'error'].includes(state)) throw new ValidationError('invalid rejection state');
-  return db.tx(async (c) => { await lockedClaim(c, id, token, ['open', 'gating']); await c.query('update content.submissions set state=$2,decision=$3,closed_at=now() where id=$1', [id, state, decision]); await c.query("update content.discovery_seen set outcome='rejected' where outcome='seen' and outcome_submission_id=$1", [id]); return { state, decision }; });
+  return db.tx(async (c) => { const s = await lockedClaim(c, id, token, ['open', 'gating', 'preparing']); await c.query('update content.submissions set state=$2,decision=$3,closed_at=now() where id=$1', [id, state, decision]); if (s.held_binding) await (await import('./cadence.mjs')).terminalizeHeld(c, s, state); await c.query("update content.discovery_seen set outcome='rejected' where outcome='seen' and outcome_submission_id=$1", [id]); return { state, decision }; });
+}
+
+export async function closeHeld(db, { submissionId, target, reason, actor }) {
+  if (target !== db.target || !actor || !['held-expired', 'held-rolled-back', 'held-cancelled'].includes(reason)) throw new ValidationError('invalid held close');
+  return db.tx(async (c) => {
+    const s = one(await c.query('select * from content.submissions where id=$1 for update', [submissionId]));
+    if (!s || s.target !== target || !s.held_binding) throw new StateError('held submission missing');
+    if (s.live_seq != null || (await c.query('select 1 from content.submission_items where submission_id=$1 and published_rev is not null', [submissionId])).rowCount) throw new StateError('held close refuses published work');
+    if (s.state === 'rejected' && s.decision === reason) return { submissionId: n(s.id), state: s.state, decision: s.decision, existing: true };
+    if (!['preparing', 'prepared'].includes(s.state)) throw new StateError('held submission already terminal');
+    await (await import('./cadence.mjs')).terminalizeHeld(c, s, 'rejected');
+    await c.query("update content.submissions set state='rejected',decision=$2,closed_at=now(),held_closure=jsonb_build_object('actor',$3::text,'reason',$2::text,'at',now()),claim_token=null,claimed_until=null where id=$1", [submissionId, reason, actor]);
+    // The submission decision and terminal attempt are the durable closure receipt.
+    return { submissionId: n(s.id), state: 'rejected', decision: reason, existing: false };
+  });
 }
 export async function markPhase(db, id, token, phase) {
   const col = { deploy_requested: 'deploy_requested_at', smoke_passed: 'smoke_passed_at', notified: 'notified_at' }[phase];

@@ -4,7 +4,7 @@ umask 077
 mode=$(basename "$0")
 if [[ "$mode" == lv-runner-generator ]]; then
   exec python3 - "$@" <<'PY'
-import errno, json, os, pathlib, pwd, re, subprocess, sys, time
+import datetime, errno, json, os, pathlib, pwd, re, subprocess, sys, time
 sys.path.insert(0, '/usr/local/libexec')
 from generator_diag import GeneratorDiagnostic, capture_generator
 if os.geteuid() != 0 or len(sys.argv) != 3:
@@ -18,12 +18,23 @@ if not scratch.is_dir() or scratch.is_symlink() or scratch.resolve().parent != r
     sys.exit(2)
 secrets = json.loads(pathlib.Path(f'/run/lv-runner/agent-secrets/{slot}.json').read_text())
 request = json.loads(pathlib.Path(f'/var/lib/lv-runner/generator-requests/{slot}.json').read_text())
+def held_publication_at(schedule, job, now, bound_target):
+    if schedule is None: return None
+    if job != 'weekly-blog' or not isinstance(schedule, dict) or set(schedule) != {'target','weekStart','slotNumber','releaseAt'}: raise ValueError('invalid held schedule')
+    if schedule['target'] not in ('staging','production') or schedule['target'] != bound_target or type(schedule['slotNumber']) is not int or schedule['slotNumber'] not in (1,2): raise ValueError('invalid held identity')
+    week = (now - datetime.timedelta(days=now.weekday())).date()
+    due = datetime.datetime.combine(week + datetime.timedelta(days=2 if schedule['slotNumber'] == 1 else 6), datetime.time(11), datetime.timezone.utc)
+    expected = due.isoformat(timespec='milliseconds').replace('+00:00','Z')
+    if now.weekday() not in (0,1) or schedule['weekStart'] != week.isoformat() or schedule['releaseAt'] != expected: raise ValueError('invalid held date')
+    return expected
+planned_at = held_publication_at(request.get('heldSchedule'), job, datetime.datetime.now(datetime.timezone.utc), secrets.get('CONTENT_TARGET'))
 script = 'scripts/weekly-blog-agent.js' if job == 'weekly-blog' else 'scripts/seo-improve-agent.js'
 keys = ('OPENROUTER_API_KEY', 'GOOGLE_APPLICATION_CREDENTIALS', 'GA_PROPERTY_ID', 'PEXELS_API_KEY') if job == 'weekly-blog' else ('OPENROUTER_API_KEY', 'GOOGLE_APPLICATION_CREDENTIALS', 'GA_PROPERTY_ID', 'DATAFORSEO_LOGIN', 'DATAFORSEO_PASSWORD', 'SERPER_API_KEY')
 env = {key: secrets[key] for key in keys if secrets.get(key)}
 env.update(HOME='/var/cache/lv-generator', PATH='/usr/local/bin:/usr/bin:/bin', NODE_ENV='production', PLAYWRIGHT_BROWSERS_PATH='/opt/lv-runner/chromium', GIT_TERMINAL_PROMPT='0', GIT_CONFIG_COUNT='2', GIT_CONFIG_KEY_0='credential.helper', GIT_CONFIG_VALUE_0='', GIT_CONFIG_KEY_1='remote.origin.pushurl', GIT_CONFIG_VALUE_1='https://invalid.invalid/denied', DRY_RUN='true' if request.get('dryRun') else 'false')
 if job == 'weekly-blog' and request.get('topic'):
     env['TOPIC_OVERRIDE'] = request['topic']
+if planned_at is not None: env['LV_PLANNED_PUBLICATION_AT'] = planned_at
 if job == 'seo-improvements': env['SEO_MODE'] = 'data'
 # Refresh loop: the trusted runner names one live post (slug) and its top search.
 refresh = request.get('refresh') if job == 'seo-improvements' else None
@@ -165,7 +176,7 @@ if [[ "$mode" == lv-runner-service ]]; then
   IFS=: read -r job target slot extra <<< "$1"
   [[ -z "${extra:-}" && "$slot" =~ ^[a-zA-Z0-9_-]{8,80}$ ]] || exit 2
   if [[ "$slot" == scheduled ]]; then slot="$(date -u +%Y%m%d%H%M)-scheduled"; fi
-  case "$job" in topic-discovery|seo-improvements|discover-businesses|news|weekly-growth-report|weekly-blog|october-blog-backfill|deploy-retry|weekly-roundup) ;; *) exit 2;; esac
+  case "$job" in topic-discovery|seo-improvements|discover-businesses|news|weekly-growth-report|weekly-blog|weekly-blog-prepare|october-blog-backfill|deploy-retry|weekly-roundup) ;; *) exit 2;; esac
   [[ "$target" == staging || "$target" == production ]] || exit 2
   # weekly-roundup is on-demand and staging-only until John authorizes production.
   [[ "$job" != weekly-roundup || "$target" == staging ]] || { echo 'weekly-roundup is staging-only' >&2; exit 2; }
@@ -174,7 +185,7 @@ if [[ "$mode" == lv-runner-service ]]; then
     [[ -f "$file" && $(stat -c '%a' "$file") == 600 && $(stat -c '%u' "$file") == 0 ]] || { echo 'runner env missing or unsafe' >&2; exit 1; }
     # Only the target-specific file may set this cutoff; never inherit a
     # shared or caller value into the other target's missed-week decisions.
-    [[ "$file" != "/etc/lv-runner-${target}.env" ]] || unset CADENCE_START_ISO_WEEK
+    [[ "$file" != "/etc/lv-runner-${target}.env" ]] || unset CADENCE_START_ISO_WEEK LV_HELD_PREPARE_ENABLED
     set -a; source "$file"; set +a
   done
   export CONTENT_TARGET="$target"
@@ -241,6 +252,7 @@ if raw:
         with os.fdopen(fd, 'w') as file: file.write(raw)
         os.chown(dest, pwd.getpwnam(user).pw_uid, grp.getgrnam(user).gr_gid)
 shared = {key: os.environ[key] for key in ('OPENROUTER_API_KEY', 'GA_PROPERTY_ID', 'PEXELS_API_KEY', 'DATAFORSEO_LOGIN', 'DATAFORSEO_PASSWORD', 'SERPER_API_KEY') if os.environ.get(key)}
+shared['CONTENT_TARGET'] = os.environ['CONTENT_TARGET']
 if raw: shared['GOOGLE_APPLICATION_CREDENTIALS'] = f'{root}/gsa-generator-{slot}.json'
 dest = f'{root}/agent-secrets/{slot}.json'
 fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -265,7 +277,7 @@ if [[ "$action" == report ]]; then
 fi
 [[ "$action" == run && $# -ge 1 ]] || usage
 job=$1; shift
-case "$job" in topic-discovery|seo-improvements|discover-businesses|news|weekly-growth-report|weekly-blog|october-blog-backfill|deploy-retry|weekly-roundup) ;; *) usage;; esac
+case "$job" in topic-discovery|seo-improvements|discover-businesses|news|weekly-growth-report|weekly-blog|weekly-blog-prepare|october-blog-backfill|deploy-retry|weekly-roundup) ;; *) usage;; esac
 target=''; slot=''; topic=''; dry_run=false; approved=false
 while (($#)); do
   case "$1" in

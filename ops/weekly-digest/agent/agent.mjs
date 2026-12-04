@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { agentInput } from '../lib/agent-input.mjs';
+import { assertFreshDigest, isoWeekKey, stageReceipt } from '../lib/stage-receipts.mjs';
 
 export const HOME_DIR = '/var/lib/lv-digest';
 export function modelEnvironment(env = process.env, home = HOME_DIR) {
@@ -48,6 +49,20 @@ export function runModel({ digest, outbox, home = HOME_DIR, piBin = '/usr/local/
     return run;
   } finally { fs.rmSync(promptFile, { force: true }); }
 }
+export function runAgentStage({ digest, home = HOME_DIR, now = new Date(), run = runModel }) {
+  const slot = isoWeekKey(now), file = path.join(home, 'receipts.jsonl');
+  try {
+    assertFreshDigest(digest, now);
+    const outbox = path.join(home, 'outbox');
+    const result = run({ digest, outbox, home });
+    if (!fs.existsSync(path.join(outbox, 'proposals.json'))) throw new Error('proposal output missing');
+    stageReceipt(file, { stage: 'agent', status: 'success', code: 'proposals-ready', slot, now });
+    return result;
+  } catch (error) {
+    stageReceipt(file, { stage: 'agent', status: 'failure', code: 'agent-failed', slot, now });
+    throw error;
+  }
+}
 function main() {
   if (Object.keys(process.env).some((k) => /^(GH_|GITHUB_)/.test(k))) {
     throw new Error('run from the token-free service, never a GitHub-authenticated parent');
@@ -55,14 +70,10 @@ function main() {
   const args = process.argv.slice(2);
   if (!args.includes('--dry-run')) fs.rmSync(path.join(HOME_DIR, 'outbox', 'proposals.json'), { force: true });
   const jsonPath = args.includes('--json') ? args[args.indexOf('--json') + 1] : path.join(HOME_DIR, 'lv-digest-latest.json');
-  if (!fs.existsSync(jsonPath)) { console.log('no digest; nothing to propose'); return; }
-  const digest = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
-  const generatedAt = Date.parse(digest?.generatedAt ?? '');
-  if (!Number.isFinite(generatedAt) || Date.now() - generatedAt > 36 * 3600_000) {
-    console.log('missing timestamp or stale digest; skipping'); return;
-  }
-  if (args.includes('--dry-run')) { console.log(prompt(digest)); return; }
-  runModel({ digest, outbox: path.join(HOME_DIR, 'outbox') });
+  let digest;
+  try { digest = JSON.parse(fs.readFileSync(jsonPath, 'utf8')); } catch { /* failure receipt below */ }
+  if (args.includes('--dry-run')) { assertFreshDigest(digest); console.log(prompt(digest)); return; }
+  runAgentStage({ digest });
   console.log('proposal model exited; publisher may validate the outbox');
 }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

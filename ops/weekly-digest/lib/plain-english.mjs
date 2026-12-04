@@ -64,6 +64,12 @@ const ENTRIES = {
     cause: 'Our automatic quality review stopped the draft before it went live.',
     impact: SLOT_OPEN, action: NEXT_TOPIC,
   },
+  'gate-model-unavailable': {
+    title: 'Quality review models are unavailable',
+    cause: 'All configured quality review models are unavailable, so the draft could not be approved.',
+    impact: SLOT_OPEN,
+    action: 'Update the configured quality review models to available replacements before retrying publication.', needsYou: true,
+  },
   'cadence content deficit': {
     title: 'Behind the 2-posts-a-week plan',
     cause: 'When this run checked, the week had fewer published posts than planned. This is a progress check, not a breakdown.',
@@ -115,6 +121,11 @@ const ENTRIES = {
   'cli-db-connect-timeout': {
     title: 'Could not reach the content database',
     cause: 'The connection to the content database timed out before it was ready.', impact: NO_CHANGE, action: RETRY,
+  },
+  'news model technical failure': {
+    title: 'News generation had a technical failure',
+    cause: 'The news writer could not finish its model step.',
+    impact: NO_CHANGE, action: 'Inspect the private news run receipt and restore the failed provider or model step.',
   },
   'cli-server': {
     title: 'Content database had a server error',
