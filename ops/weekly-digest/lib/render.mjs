@@ -3,7 +3,7 @@
 // (shared plain-English map), next week, what's working; the raw run log sits in
 // a collapsed appendix so nothing is lost. Plain system CSS, no JS, no external
 // assets. John prefers plain, simple, dense UIs.
-import { actionMovementLines, searchClicksLead, execSummary, fmtDate } from './digest.mjs';
+import { actionMovementLines, searchClicksLead, execSummary, fmtDate, outputScoreboard } from './digest.mjs';
 import { renderFixerSection } from './fixer-section.mjs';
 import { renderPrecheckDiagnostics } from './precheck-candidates.mjs';
 import { renderRefreshed } from './refreshed.mjs';
@@ -88,7 +88,7 @@ export function renderHtml(model) {
 
   const shipped = x.shipped.length
     ? `<ol class="shipped">${x.shipped.map((p) => `<li><span class="day">${esc(day(p.date))}</span>${link(p.url, p.title)}<span class="sec">${esc(p.section)}</span></li>`).join('')}</ol>`
-    : '<p class="empty">Nothing went live this week.</p>';
+    : `<p class="empty">${outputScoreboard(model).known ? 'No verified publications in this ISO week.' : 'Publication evidence unavailable.'}</p>`;
 
   // Live-site problems (and anything that needs John) in full; test-site-only
   // noise in one line, since readers never saw it.
@@ -224,7 +224,8 @@ footer{margin-top:28px;color:var(--faint);font-size:11px}
 <p class="meta">Generated ${esc(when(model.generatedAt))} (Toronto) · search figures cover ${esc(x.gscRange ?? 'the latest complete week')}</p>
 
 <section class="verdict">
-<p class="headline">${esc(searchClicksLead(model.gsc))}</p>
+<p class="headline">${esc(x.scoreboard)}</p>
+<p>${esc(searchClicksLead(model.gsc))}</p>
 <p>${esc(x.headline)}</p>
 <p>${esc(x.problems)}</p>
 <p class="ask">${esc(x.ask)}</p>
@@ -234,6 +235,7 @@ footer{margin-top:28px;color:var(--faint);font-size:11px}
 
 <h2>What shipped</h2>
 ${shipped}
+${Number.isInteger(model.newsNoPost) && model.newsNoPost > 0 ? `<p>Daily news: ${esc(model.newsNoPost)} healthy checks found no evidence-qualified story.</p>` : ''}
 
 <h2>What we did → what it moved</h2>
 ${renderActionMovements(model.actions)}
@@ -257,11 +259,11 @@ ${weeks.length ? `<div class="cols">
 
 <details>
 <summary>Appendix: run log, schedule, search detail and fetch notes</summary>
-<h2>Posted this week (live site)</h2>
+<h2>Sitemap changes (publication not established)</h2>
 ${table(['Section', 'Page', 'Last mod'], model.posted.items.map((p) => [
     esc(p.section), link(p.url, p.title ?? p.url),
     `<time>${esc(isDay(p.lastmod) ? p.lastmod : new Date(p.lastmod).toISOString().slice(0, 16).replace('T', ' '))}</time>`,
-  ]), { empty: 'nothing posted in the window' })}
+  ]), { empty: 'no sitemap changes in the window' })}
 ${renderPrecheckDiagnostics(model)}
 <h2>Loop runs</h2>
 <p class="dim">${s.total} runs: ${s.success} ok · ${s.failure} failed · ${s.held} held · ${s.incomplete} incomplete${model.queue?.held ? ' · <b>loops HELD</b>' : ''}</p>

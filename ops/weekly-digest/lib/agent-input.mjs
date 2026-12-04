@@ -14,6 +14,7 @@ export function redact(value, secrets = []) {
 const short = (s, max = 160) => redact(s).replace(/[\r\n\x00-\x1f]/g, ' ').slice(0, max);
 const date = (s) => typeof s === 'string' && Number.isFinite(Date.parse(s)) ? new Date(s).toISOString() : null;
 const rows = (v) => Array.isArray(v) ? v.filter((r) => r && typeof r === 'object').slice(0, 200) : [];
+const safeCode = (value) => /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/.test(value ?? '') ? value : 'operational-error';
 
 export function agentInput(digest) {
   return {
@@ -21,7 +22,7 @@ export function agentInput(digest) {
     window: { from: date(digest?.window?.from), to: date(digest?.window?.to) },
     failures: rows(digest?.failures).map((r) => ({
       job: short(r.job), timestamp: date(r.timestamp ?? r.startedAt),
-      refusalCode: short(r.refusalCode ?? r.code), reason: short(r.reason),
+      refusalCode: safeCode(r.refusalCode ?? r.code), reason: safeCode(r.refusalCode ?? r.code),
     })),
     queue: {
       held: typeof digest?.queue?.held === 'boolean' ? digest.queue.held : null,
@@ -32,13 +33,26 @@ export function agentInput(digest) {
     posted: { items: rows(digest?.posted?.items).map((p) => ({
       title: short(p.title), url: publicUrl(p.url),
     })) },
+    output: safeOutput(digest?.output),
+    newsNoPost: Number.isInteger(digest?.newsNoPost) && digest.newsNoPost >= 0 ? digest.newsNoPost : null,
     gsc: digest?.gsc === 'ok' || ['treg', 'vm', 'treg (google-search-console)', 'vm googleapis (runner GSA, read-only)'].includes(digest?.gsc?.source) ? 'ok' : 'unavailable',
   };
+}
+function safeOutput(value) {
+  if (value?.observer !== 'available' || value.target !== 'production' || !/^\d{4}-\d{2}-\d{2}$/.test(value.weekStart ?? '')
+    || !Array.isArray(value.content) || !Array.isArray(value.news)
+    || value.contentCount !== value.content.length || value.newsCount !== value.news.length) return null;
+  const items = (list) => rows(list).map((item) => ({ url: publicUrl(item.url) }));
+  return { target: 'production', observer: 'available', weekStart: value.weekStart,
+    contentCount: value.contentCount, newsCount: value.newsCount, content: items(value.content), news: items(value.news) };
 }
 function publicUrl(value) {
   try {
     const url = new URL(value);
-    if (url.protocol !== 'https:' || url.hostname !== 'libertyvillage.co' || url.username || url.password) return '';
-    return short(`${url.origin}${url.pathname}`, 300);
+    if (url.protocol !== 'https:' || url.hostname !== 'libertyvillage.co' || url.username || url.password
+      || !/^\/blog\/[a-z0-9]+(?:-[a-z0-9]+)*$/.test(url.pathname) || url.pathname.length > 260) return '';
+    // This allowlisted public path is a permalink, not free-form diagnostics:
+    // a legitimate long slug must not be mistaken for a credential and clipped.
+    return `${url.origin}${url.pathname}`;
   } catch { return ''; }
 }

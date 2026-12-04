@@ -26,6 +26,8 @@
   <string>__HOME__/Library/Logs/lv-weekly-digest.log</string>
   <key>EnvironmentVariables</key>
   <dict>
+    <key>LC_ALL</key>
+    <string>C</string>
     <key>PATH</key>
     <string>__HOME__/.hermes/node/bin:/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin</string>
   </dict>

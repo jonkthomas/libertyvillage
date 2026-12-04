@@ -34,11 +34,12 @@ export async function vmExec(command, { timeoutMs = 90_000, asRoot = false } = {
 
 /** Fetch the file list + contents of runner JSONL logs for files touched in the window. */
 export async function fetchVmLogs(fromIso) {
+  if (!/^\d{4}-\d{2}-\d{2}T[0-9:.]+Z$/.test(fromIso ?? '') || !Number.isFinite(Date.parse(fromIso))) throw new Error('invalid log window');
   // File mtimes decide candidacy; contents decide the real window (parseRun filters).
   const script = `
 set -e
 from_s=$(date -u -d "${fromIso}" +%s 2>/dev/null || echo 0)
-cd ${RUN_LOG_DIR} 2>/dev/null || exit 0
+cd ${RUN_LOG_DIR} 2>/dev/null || exit 1
 for f in *.jsonl; do
   [ -e "$f" ] || continue
   m=$(stat -c %Y "$f")
@@ -55,6 +56,63 @@ done`;
     if (name && name.endsWith('.jsonl')) files[name] = body;
   }
   return files;
+}
+
+/** Strict root-only read of monitor receipts/config. No model/env secrets leave VM. */
+export async function fetchVmHealthSnapshot(execute = vmExec) {
+  const out = await execute(`python3 - <<'PY'
+import os,json,subprocess,datetime
+jobs=[]
+for job in ['topic-discovery','discover-businesses','news','weekly-growth-report','weekly-blog','weekly-roundup','october-blog-backfill','seo-improvements']:
+ r=subprocess.run(['systemctl','is-enabled','lv-runner-'+job+'.timer'],capture_output=True,text=True)
+ mode=r.stdout.strip() or ('not-found' if r.returncode==4 else '')
+ if mode not in ['enabled','enabled-runtime','disabled','masked','masked-runtime','static','indirect','not-found','linked','linked-runtime','alias','generated','transient']: raise RuntimeError('timer read failed')
+ jobs.append({'job':job,'mode':'backfill' if job=='october-blog-backfill' else 'enabled' if mode in ['enabled','enabled-runtime'] else 'disabled','period':'daily' if job=='news' else 'weekly'})
+def read(file):
+ with open(file) as f: return json.load(f)
+def rows(file):
+ if not os.path.exists(file): return []
+ with open(file) as f: return [json.loads(line) for line in f if line.strip()]
+try: fixer=read('/var/lib/lv-ops-fixer/last-useful-sweep.json')
+except FileNotFoundError: fixer={}
+stages=rows('/var/lib/lv-digest/receipts.jsonl')+rows('/var/lib/lv-digest-publisher/receipts.jsonl')+rows('/var/lib/lv-digest-notifier/receipts.jsonl')
+incidents=[]
+for file in ['/var/lib/lv-ops-fixer/incidents.json','/var/lib/lv-digest-notifier/incidents.json','/var/lib/lv-runner/incidents.json']:
+ if os.path.exists(file): incidents+=list(read(file)['incidents'].values())
+print(json.dumps({'version':1,'observedAt':datetime.datetime.now(datetime.timezone.utc).isoformat(),'held':os.path.exists('/etc/lv-runner.hold'),'jobs':jobs,'fixer':fixer,'stages':stages,'incidents':incidents}))
+PY`, { asRoot: true, timeoutMs: 60_000 });
+  return JSON.parse(out.trim());
+}
+
+export async function fetchWeeklyOutputOnVm({ weekStart }, execute = vmExec, {
+  sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), log = () => {},
+} = {}) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(weekStart ?? '')) throw new Error('invalid output week');
+  // The launcher holds this lock through checkout, npm ci and job execution.
+  // Never load Node modules from the checkout while a runner can replace them.
+  const script = `set -e
+if [ -e /run/lv-runner/global.lock ]; then
+  exec 9</run/lv-runner/global.lock
+  flock -s -n 9 || { echo '{"digestRead":"checkout-busy"}'; exit 0; }
+fi
+if output=$(
+set -e
+cd /srv/lv-runner/repo || exit 1
+set -a; . /etc/lv-runner.env || exit 1; . /etc/lv-runner-production.env || exit 1; set +a
+node ops/weekly-digest/lib/output-status.mjs --week-start '${weekStart}' --target production
+); then printf '%s\\n' "$output"
+else echo '{"digestRead":"checkout-unavailable"}'; fi`;
+  // EST Monday 08:00 overlaps discover-businesses at 13:00 UTC. If the
+  // checkout/lock is unavailable, allow that window to finish (two 5-min waits).
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const out = await execute(script, { asRoot: true, timeoutMs: 90_000 });
+    const result = JSON.parse(out.trim());
+    const retry = ['checkout-busy', 'checkout-unavailable'].includes(result?.digestRead);
+    log(`weekly output read attempt ${attempt}/3: ${retry ? result.digestRead : 'complete'}`);
+    if (!retry) return result;
+    if (attempt < 3) { log('weekly output read retry in 300000ms'); await sleep(300_000); }
+  }
+  throw new Error('weekly output evidence unavailable after 3 attempts');
 }
 
 /** Timer queue state + hold file. Uses systemd 255 JSON output. */

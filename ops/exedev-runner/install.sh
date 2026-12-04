@@ -5,6 +5,7 @@ root=$(cd "$(dirname "$0")" && pwd)
 [[ "$(node --version)" == v22.23.2 ]] || { echo 'Node v22.23.2 required' >&2; exit 1; }
 bash -n "$root/launcher.sh"
 node --check "$root/runner.mjs"
+for module in runner-alert-contract incidents stage-receipts; do node --check "$root/../weekly-digest/lib/$module.mjs"; done
 python3 -c 'import pathlib,sys; compile(pathlib.Path(sys.argv[1]).read_text(), sys.argv[1], "exec")' "$root/generator_diag.py"
 id lv-runner >/dev/null 2>&1 || useradd --system --home /var/lib/lv-runner --shell /usr/sbin/nologin lv-runner
 id lv-generator >/dev/null 2>&1 || useradd --system --home /var/cache/lv-generator --shell /usr/sbin/nologin lv-generator
@@ -17,6 +18,10 @@ install -d -m 0755 /opt/lv-runner/chromium
 install -d -m 0755 /usr/local/libexec /usr/local/bin
 install -m 0755 -o root -g root "$root/launcher.sh" /usr/local/libexec/lv-runner-launcher
 install -m 0644 -o root -g root "$root/runner.mjs" /usr/local/libexec/lv-runner-runner.mjs
+install -d -m 0755 /usr/local/libexec/lv-runner-alerts
+for module in runner-alert-contract incidents stage-receipts; do
+  install -m 0644 -o root -g root "$root/../weekly-digest/lib/$module.mjs" "/usr/local/libexec/lv-runner-alerts/$module.mjs"
+done
 install -m 0644 -o root -g root "$root/generator_diag.py" /usr/local/libexec/generator_diag.py
 ln -sfn /usr/local/libexec/lv-runner-launcher /usr/local/bin/lv-runner
 ln -sfn /usr/local/libexec/lv-runner-launcher /usr/local/libexec/lv-runner-service

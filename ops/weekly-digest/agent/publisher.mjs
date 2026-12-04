@@ -6,6 +6,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { redact } from '../lib/agent-input.mjs';
+import { assertFreshDigest, isoWeekKey, stageReceipt } from '../lib/stage-receipts.mjs';
 
 const REPO = 'jonkthomas/libertyvillage';
 const GH = '/usr/local/bin/gh';
@@ -86,6 +87,18 @@ export function publish(outbox, { token, stateDir, execute = spawnSync, dryRun =
     return urls;
   } finally { fs.rmSync(work, { recursive: true, force: true }); }
 }
+export function runPublisherStage({ digest, stateDir = '/var/lib/lv-digest-publisher', now = new Date(), run }) {
+  const slot = isoWeekKey(now), file = path.join(stateDir, 'receipts.jsonl');
+  try {
+    assertFreshDigest(digest, now);
+    const result = run();
+    stageReceipt(file, { stage: 'publisher', status: 'success', code: 'proposals-published', slot, now });
+    return result;
+  } catch (error) {
+    stageReceipt(file, { stage: 'publisher', status: 'failure', code: 'publisher-failed', slot, now });
+    throw error;
+  }
+}
 function main() {
   const args = process.argv.slice(2);
   const options = new Map();
@@ -100,13 +113,20 @@ function main() {
     }
   }
   const file = options.get('--outbox') ?? '/var/lib/lv-digest/outbox/proposals.json';
-  if (!fs.existsSync(file)) { console.log('no outbox; nothing to publish'); return; }
-  const outbox = readOutbox(file);
-  validateOutbox(outbox);
-  const credential = process.env.CREDENTIALS_DIRECTORY && path.join(process.env.CREDENTIALS_DIRECTORY, 'github-token');
   const dryRun = !options.has('--publish');
-  const token = !dryRun && credential ? fs.readFileSync(credential, 'utf8').trim() : undefined;
-  const result = publish(outbox, { token, dryRun, stateDir: options.get('--state-dir') ?? '/var/lib/lv-digest-publisher' });
+  const stateDir = options.get('--state-dir') ?? '/var/lib/lv-digest-publisher';
+  const operation = () => {
+    const outbox = readOutbox(file);
+    validateOutbox(outbox);
+    const credential = process.env.CREDENTIALS_DIRECTORY && path.join(process.env.CREDENTIALS_DIRECTORY, 'github-token');
+    const token = !dryRun && credential ? fs.readFileSync(credential, 'utf8').trim() : undefined;
+    return publish(outbox, { token, dryRun, stateDir });
+  };
+  let digest;
+  if (!dryRun) {
+    try { digest = JSON.parse(fs.readFileSync('/var/lib/lv-digest/lv-digest-latest.json', 'utf8')); } catch { /* failure receipt below */ }
+  }
+  const result = dryRun ? operation() : runPublisherStage({ digest, stateDir, run: operation });
   console.log(JSON.stringify(result));
 }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
