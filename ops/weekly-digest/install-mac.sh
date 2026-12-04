@@ -21,7 +21,7 @@ NODE_BIN="$HOME/.hermes/node/bin/node"
 import { pathToFileURL } from 'node:url';
 const {loadMacRoute}=await import(pathToFileURL(process.argv[2]+'/lib/mac-delivery.mjs'));
 const route=loadMacRoute(process.argv[3]);
-if (!route.LV_MAC_SLACK_WEBHOOK_URL) { console.error('FATAL: credential missing: LV_MAC_SLACK_WEBHOOK_URL in mac-notifier.env (0600); verify its destination before activation'); process.exit(1); }
+if (!route.LV_MAC_SLACK_WEBHOOK_URL && route.LV_MAC_HERMES_FALLBACK !== '1') { console.error('FATAL: credential missing: set LV_MAC_SLACK_WEBHOOK_URL or LV_MAC_HERMES_FALLBACK=1 in mac-notifier.env (0600); verify its destination before activation'); process.exit(1); }
 JS
 
 # 1. Stable, launchd-readable copy of the digest code (source of truth stays the repo).

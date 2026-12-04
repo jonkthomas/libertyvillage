@@ -25,15 +25,16 @@ spec-deck tailnet server at `127.0.0.1:8787` behind
 3. Publish to `~/.pi/agent/spec-decks/lv-digest/lv-digest-YYYY-MM-DD.html`
    → `https://ofia.tail97aece.ts.net/decks/lv-digest/…`.
 4. Post `ISO week N: blog x/2, news y`, canonical public URLs and the report
-   through the independently configured Mac webhook. Missing output evidence
-   reads `unknown`, never zero. Hermes Ofia is an optional async fallback.
+   through the independently configured Mac route. Missing output evidence
+   reads `unknown`, never zero. Hermes Ofia can be the only route or an async
+   webhook fallback.
 5. Push only an allowlisted, redacted projection to the VM:
    `/var/lib/lv-digest/lv-digest-latest.json`. It contains failure/refusal job,
    timestamp, code and short reason, queue state, public posted titles/URLs,
    and GSC `ok`/`unavailable`. No queries, analytics pages, raw runs, notes,
    VM diagnostics, private links or GSC error details go to the model.
 
-Provision `LV_MAC_SLACK_WEBHOOK_URL` in
+For webhook delivery, provision `LV_MAC_SLACK_WEBHOOK_URL` in
 `~/.local/share/lv-weekly-digest/mac-notifier.env` (0600) independently from
 VM configuration. Verify its workspace/channel and John's access before install;
 a webhook's bound channel is not inferred from the Hermes target.
@@ -41,6 +42,19 @@ a webhook's bound channel is not inferred from the Hermes target.
 `hermes --profile ofia send -t slack:C0B6HEAHZT4 --json` with stdin, an async
 180-second deadline and acknowledged message-ID retention. The primary webhook
 has a 15-second deadline. No credential goes in argv or receipts.
+
+For Hermes-only delivery, create
+`~/.local/share/lv-weekly-digest/mac-notifier.env` with mode **0600** and only:
+
+```dotenv
+LV_MAC_HERMES_FALLBACK=1
+```
+
+This requires `~/.local/bin/hermes` and uses the **ofia** profile's existing
+Slack bot token to send to channel **C0B6HEAHZT4**. No webhook is required.
+The installer accepts either a valid webhook or this exact enabled flag before
+copying code or loading either LaunchAgent. Both daily health incidents and
+the digest's short delivery-failure incident use the enabled Hermes route.
 
 The former synchronous 60-second Hermes path exceeded its deadline under Monday
 host load (cold start/plugin discovery plus send). Raising its deadline alone
