@@ -1,6 +1,6 @@
 # exe.dev content runner package
 
-This package implements the six regular UTC jobs and optional October backfill (plus the on-demand staging-only `weekly-roundup`) in `docs/specs/exedev-content-runner.md` r7. The root launcher reads the two mode-0600 env files, binds one target, and starts the same `lv-runner@.service` for calendar and on-demand work. The Node worker pins one public Git SHA per run and uses only the pinned tree for content export, submit, gate, deploy and smoke. It creates a disposable scratch copy for the blog and SEO SDK agents. The generator runs as `lv-generator` in a transient systemd unit with `ProtectSystem=strict`, `ReadWritePaths` limited to scratch and cache, `NoNewPrivileges`, and only its job's source/AI keys. It has no DB URL, deploy hook, Slack webhook, bypass, SerpApi, GitHub token, or exe.dev proxy. The trusted worker treats scratch as disposable: it copies only bounded, regular-file `data/*.json`, blog JPGs, and declared task artifacts into the trusted tree; it never parses, executes or copies scratch code/config. All other changed paths are logged with a bounded name list and discarded without application-level reads or copying; the trusted Git status path census may hash tracked bytes. A missing required output or invalid transfer artifact fails closed.
+This package implements the six regular UTC jobs, optional held-blog preparation and optional October backfill (plus the on-demand staging-only `weekly-roundup`) in `docs/specs/exedev-content-runner.md` r7. The root launcher reads the two mode-0600 env files, binds one target, and starts the same `lv-runner@.service` for calendar and on-demand work. The Node worker pins one public Git SHA per run and uses only the pinned tree for content export, submit, gate, deploy and smoke. It creates a disposable scratch copy for the blog and SEO SDK agents. The generator runs as `lv-generator` in a transient systemd unit with `ProtectSystem=strict`, `ReadWritePaths` limited to scratch and cache, `NoNewPrivileges`, and only its job's source/AI keys. It has no DB URL, deploy hook, Slack webhook, bypass, SerpApi, GitHub token, or exe.dev proxy. The trusted worker treats scratch as disposable: it copies only bounded, regular-file `data/*.json`, blog JPGs, and declared task artifacts into the trusted tree; it never parses, executes or copies scratch code/config. All other changed paths are logged with a bounded name list and discarded without application-level reads or copying; the trusted Git status path census may hash tracked bytes. A missing required output or invalid transfer artifact fails closed.
 
 Scratch is removed after generator success or failure; before each run the root launcher logs and removes direct scratch entries and slot secret files older than two days, excluding the current slot and slots with active runner/generator units, without following symlinks.
 
@@ -117,3 +117,36 @@ The opt-in `october-blog-backfill` daily job uses the existing cadence ledger,
 trusted blog generator and publication path for the seven requested October
 labels, at most one post per actual UTC date. Its timer is installed without
 being enabled. No October news backfill and no SEO activation.
+
+
+## Optional held-blog preparation
+
+`weekly-blog-prepare` prepares up to two reviewed posts on Monday/Tuesday at
+14:00 UTC, binding slot 1 to Wednesday 11:00 UTC and slot 2 to Sunday 11:00 UTC.
+The existing Wednesday/Sunday weekly-blog job releases the same approved revisions
+when due. Preparation does not publish, deploy, smoke or resume ordinary pending
+publications. It uses existing qualified inventory without a discovery refill.
+Both jobs use the same target environment, source policy and weekly-blog failure
+incident path. A held result is private supply; only hosted, smoked exact revisions
+count toward weekly output. Missed dates expire before recovery; never-public
+closures require fresh admission and review before intent reuse.
+
+The installer installs this timer **disabled** (also on reinstall).
+`bash ops/exedev-runner/install.sh --plan` renders its actual unit actions without
+installing anything. Activation additionally requires `LV_HELD_PREPARE_ENABLED=1`
+in the target-specific env file; a shared/caller value is discarded. This does
+not grant activation authority. Keep preparation off until the compatible CLI,
+runner, root launcher and generator have been reviewed and installed together.
+Pause/drain runners and migrate through **0010 before deploying this code**;
+0010 replaces CHECKs and waits on in-flight row locks. Cadence preflight refuses
+an older schema. Existing Wednesday/Sunday/news/SEO unit schedules are unchanged.
+
+While holds exist, freeze the content-policy code and effective `LINT_MODE` /
+`LV_VOICE_BLOCKING` environment between preparation and release. A changed policy,
+source, date or image invalidates approval and closes never-public work before
+fresh selection; approved dates are never rewritten. Before a required deploy or
+rollback, use the compatible CLI to close never-public holds, then deploy and
+prepare fresh work. Keep forward schema 0010; a pre-0008/0009 code rollback is
+unsafe. The multi-day hold uses the durable attempt ledger; each run reacquires
+an ordinary lease of at most 3600 seconds. Already-terminal attempts never clear
+or update the slot lease when closed, preserving a newer claimant's reservation.
