@@ -473,7 +473,7 @@ async function drive({ db, id, token, actor, script, env, deps, checkout, rt }) 
   for (;;) {
     let state = await getSubmission(db, id);
     const { submission } = state;
-    if (submission.state === 'published') return publishTail({ db, id, token, actor, env, deps });
+    if (submission.state === 'published') return publishTail({ db, id, token, actor, env, deps, previouslyNotified: Boolean(submission.notified_at) });
     if (submission.state === 'prepared') {
       if (rt.mode === 'prepare') return { result: { submissionId: id, state: 'prepared', releaseAt: submission.release_at }, exitCode: 0 };
       if (rt.mode !== 'release') throw new StateError('held release required');
@@ -640,7 +640,7 @@ async function drive({ db, id, token, actor, script, env, deps, checkout, rt }) 
   }
 }
 
-async function publishTail({ db, id, token, actor, env, deps }) {
+async function publishTail({ db, id, token, actor, env, deps, previouslyNotified }) {
   const propagation = await propagate(db, { submissionId: id, token, actor, env, deps });
   const refreshed = await getSubmission(db, id);
   if (refreshed.submission.state === 'published') {
@@ -657,10 +657,12 @@ async function publishTail({ db, id, token, actor, env, deps }) {
     result: {
       submissionId: id, state: refreshed.submission.state, decision: refreshed.submission.decision,
       overall: last?.overall == null ? null : Number(last.overall), repairs: refreshed.submission.repairs,
-      // Success receipts record who judged, exactly like closed() does; D4: a
-      // fallback-approved publish is visible in the receipt (model != GATE_MODEL).
+      // Provenance belongs to judging time; a retired primary is not a fallback.
+      // Keep it on every receipt, but request the runner notice only on the
+      // first successful notification, not when an operator re-gates a publish.
       model: typeof last?.verdict?.model === 'string' ? last.verdict.model : null,
-      ...(typeof last?.verdict?.model === 'string' && last.verdict.model !== GATE_MODEL ? { judgedByFallback: true } : {}),
+      ...(last?.verdict?.judgedByFallback === true ? { judgedByFallback: true,
+        ...(!previouslyNotified && propagation.exitCode === 0 && propagation.notified ? { fallbackJudgeNotice: true } : {}) } : {}),
       liveSeq: refreshed.submission.live_seq == null ? null : Number(refreshed.submission.live_seq), published,
       deploy: propagation.deploy, smoke: propagation.smoke, notified: propagation.notified,
       ...(propagation.compensation ? { compensation: propagation.compensation } : {}),

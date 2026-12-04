@@ -46,9 +46,24 @@ test('every known code maps to a plain cause, impact and action', () => {
 
 test('every runner failure class and CLI failure reason has a plain explanation', () => {
   const cli = ['cli-claim', 'cli-conflict', 'cli-database', 'cli-database-target', 'cli-db-connect-timeout', 'cli-network', 'cli-operation', 'cli-permission',
-    'cli-schema', 'cli-server', 'cli-state', 'cli-target', 'cli-timeout', 'cli-validation', 'invalid-json', 'operational-error'];
+    'cli-schema', 'cli-server', 'cli-state', 'cli-target', 'cli-timeout', 'cli-validation', 'invalid-json', 'operational-error', 'gate-model-unavailable'];
   const gate = ['lint', 'validation', 'not-converging', 'unrepairable', 'exhausted', 'block', 'conflict', 'error', 'smoke-failed', 'timeout', 'state-error'];
   for (const code of [...SAFE_FAILURES, ...cli, ...gate]) assert.equal(explain(code).known, true, `no plain-English entry for "${code}"`);
+});
+
+test('unavailable gate models explain the publication stop and configuration repair', () => {
+  const explanation = explain('gate-model-unavailable');
+  assert.equal(explanation.known, true);
+  assert.match(explanation.cause, /review models.*unavailable/i);
+  assert.match(explanation.impact, /slot.*open/i);
+  assert.match(explanation.action, /update.*review model/i);
+  assert.doesNotMatch(explanation.action, /retried automatically|tries again|Nothing to do/);
+  assert.match(alertText({ job: 'weekly-blog', target: 'staging', slot: 'fixture', reason: 'gate-model-unavailable' }, plainMap), /review models/i);
+  const model = realShaped();
+  model.failures = [{ job: 'weekly-blog', target: 'production', slot: 'fixture', startedAt: '2026-10-25T15:00:00.000Z', reason: 'gate-model-unavailable', file: 'f' }];
+  model.runs.list = [];
+  assert.equal(execSummary(model).problems, '1 issue this week, needs you.');
+  assert.match(execSummary(model).ask, /update.*review model/i);
 });
 
 test('lint sub-codes get a specific cause; an unseen lint rule keeps the generic one', () => {

@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { CADENCE, claimWeeklyInventoryDiscovery, dayPolicy, reservePack, runWeeklyBlog, parseGeneratorDiagnostic, parseDiscoveryOutcome, readGeneratorRelay, runScopedEvidenceSource, gateEvidenceSubmission, command, classifyCliFailure, contentCli, runCadencePreflight } from '../../ops/exedev-runner/runner.mjs';
 import { BUSINESSES, FRI, SUN, TOPICS, WED, attemptsOf, createWorld, modules, submitCalls, topic } from './fake-cadence.mjs';
+import { GATE_MODEL_FALLBACKS } from '../../scripts/automation/constants.mjs';
 
 const run = (world, request = {}) => runWeeklyBlog({ target: 'staging', slot: '202609301100-testslot', request, deps: world.deps });
 const withWorld = (t, options) => { const world = createWorld(options); t.after(() => world.cleanup()); return world; };
@@ -193,6 +194,18 @@ test('business discovery terminal error closes evidence, but operational exit 1 
   assert.deepEqual(gateEvidenceSubmission(id, 'staging', actor, (args) => args[0] === 'gate'
     ? { code: 2, stdout: '{}' }
     : { code: 0, stdout: JSON.stringify({ submission: { state: 'compensated' } }) }), { state: 'empty' });
+});
+
+test('runner notifies a fresh fallback approval, but not a re-gated historical approval', () => {
+  for (const fresh of [true, false]) {
+    const notifications = {};
+    const cli = (args) => args[0] === 'gate'
+      ? { code: 0, stdout: JSON.stringify({ submissionId: 42, state: 'published', decision: 'go',
+        model: GATE_MODEL_FALLBACKS[0], judgedByFallback: true, ...(fresh ? { fallbackJudgeNotice: true } : {}) }) }
+      : { code: 0, stdout: JSON.stringify({ submission: { state: 'published', smoke_passed_at: '2026-12-02T00:00:00Z' } }) };
+    assert.deepEqual(gateEvidenceSubmission(42, 'staging', 'test:receipt', cli, () => {}, notifications), { state: 'smoked' });
+    assert.equal(notifications.fallbackJudge, fresh ? GATE_MODEL_FALLBACKS[0] : undefined);
+  }
 });
 
 const bar = (slug) => ({ slug, name: slug, category: 'bars', description: 'A neighbourhood bar with a daily happy hour.', address: '10 Liberty Street, Toronto', hours: 'Mon-Sun 9am-9pm', phone: '416-555-0000', website: `https://${slug}.example` });
