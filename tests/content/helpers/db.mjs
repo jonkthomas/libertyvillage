@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { openDb } from '../../../scripts/content/db.mjs';
 const migrationsDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '../../../scripts/content/migrations');
-export async function testDb() {
+export async function testDb({ through } = {}) {
   const source = process.env.CONTENT_TEST_DATABASE_URL;
   if (!source) throw new Error('CONTENT_TEST_DATABASE_URL required');
   const url = new URL(source);
@@ -17,7 +17,7 @@ export async function testDb() {
   url.pathname = `/${name}`;
   process.env.CONTENT_DATABASE_URL = url.href;
   const db = await openDb({ expectDb: name });
-  const files = (await readdir(migrationsDir)).filter((f) => /^\d{4}_.+\.sql$/.test(f)).sort();
+  const files = (await readdir(migrationsDir)).filter((f) => /^\d{4}_.+\.sql$/.test(f) && (!through || f.slice(0, 4) <= through)).sort();
   const versions = [];
   for (const file of files) {
     await db.query(await readFile(path.join(migrationsDir, file), 'utf8'));

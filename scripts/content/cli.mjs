@@ -13,7 +13,7 @@ import { formatCadenceAlert, formatStorageAlert } from './notify.mjs';
 import { roundupPublicationMode } from './roundup-mode.mjs';
 import fs from 'node:fs';
 const migrationsDir = path.dirname(fileURLToPath(new URL('./migrations/0001_content.sql',import.meta.url)));
-const CADENCE_SCHEMA_GUIDANCE = 'cadence schema unavailable; apply content migrations 0002 through 0005 before installing the new runner';
+const CADENCE_SCHEMA_GUIDANCE = 'cadence schema unavailable; apply content migrations through 0010 before deploying the runner/CLI';
 export class CadenceSchemaError extends Error {
   constructor() { super(CADENCE_SCHEMA_GUIDANCE); this.code = 'CadenceSchemaError'; }
 }
@@ -22,10 +22,16 @@ export class CadenceSchemaError extends Error {
 export async function preflightCadenceSchema(db) {
   const ledger = (await db.query("select to_regclass('content.schema_migrations') as name")).rows[0].name;
   if (!ledger) throw new CadenceSchemaError();
-  const versions = new Set((await db.query("select version from content.schema_migrations where version in ('0002','0003','0004','0005')")).rows.map((row) => row.version));
-  if (!['0002', '0003', '0004', '0005'].every((version) => versions.has(version))) throw new CadenceSchemaError();
+  const versions = new Set((await db.query("select version from content.schema_migrations where version in ('0002','0003','0004','0005','0010')")).rows.map((row) => row.version));
+  if (!['0002', '0003', '0004', '0005', '0010'].every((version) => versions.has(version))) throw new CadenceSchemaError();
   const tables = (await db.query("select to_regclass('content.cadence_slots') as slots, to_regclass('content.cadence_attempts') as attempts, to_regclass('content.cadence_alerts') as alerts, to_regclass('content.cadence_evidence_retries') as evidence")).rows[0];
   if (!tables.slots || !tables.attempts || !tables.alerts || !tables.evidence) throw new CadenceSchemaError();
+  const columns = new Set((await db.query("select column_name from information_schema.columns where table_schema='content' and table_name='submissions'")).rows.map((row) => row.column_name));
+  if (!['release_at', 'prepared_at', 'held_binding', 'prepared_identity', 'held_closure', 'held_release_receipt'].every((column) => columns.has(column))) throw new CadenceSchemaError();
+  const checks = (await db.query(`select conname,convalidated,pg_get_constraintdef(oid) as definition from pg_constraint
+    where conrelid='content.submissions'::regclass and contype='c' and conname in ('submissions_state_check','submissions_held_check')`)).rows;
+  if (!['submissions_state_check', 'submissions_held_check'].every((name) => checks.some((check) =>
+    check.conname === name && check.convalidated && check.definition.includes("'preparing'") && check.definition.includes("'prepared'")))) throw new CadenceSchemaError();
 }
 export function safeCliError(error) {
   const code = error?.code ?? 'Error';
@@ -108,7 +114,7 @@ export async function runCli(argv = process.argv.slice(2), { delegates = {}, env
     console.error(JSON.stringify({target:{db:null,host:null}}));
     return { result:await restoreSnapshot({from:required(opts.from,'--from'),root:required(opts.root,'--root')}),exitCode:0 };
   }
-  const mutators = new Set(['migrate','seed','submit','gate','deploy','unpublish','rollback','gc-assets','reset']);
+  const mutators = new Set(['migrate','seed','submit','gate','prepare','release','held-close','held-expire','deploy','unpublish','rollback','gc-assets','reset']);
   const cadenceMutators = new Set(['reserve','renew','release','attempt','attach','outcome','deadline','deliver-alerts','evidence-claim','evidence-state','evidence-retry']);
   if (command === 'cadence' && cadenceMutators.has(argv[1])) mutators.add('cadence');
   if (command === 'refresh' && argv[1] !== 'list') mutators.add('refresh');
@@ -247,6 +253,17 @@ export async function runCli(argv = process.argv.slice(2), { delegates = {}, env
       case 'stats': { result=await store.stats(db); result.warn=result.projectBytes>350*1024*1024; if (opts.alert && result.warn && process.env.SLACK_WEBHOOK_URL) await fetch(process.env.SLACK_WEBHOOK_URL,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({text:formatStorageAlert({ projectBytes: result.projectBytes })})}); break; }
       case 'gc-assets': result=await gcAssets(db,opts); break;
       case 'submit': { const submitContent=delegates.submitContent ?? (await import('./submit.mjs')).submitContent; ({result,exitCode}=await submitContent(db,opts)); break; }
+      case 'prepare': {
+        const { prepareContent } = await import('./gate.mjs');
+        ({ result, exitCode } = await prepareContent(db, opts, delegates.heldRuntime)); break;
+      }
+      case 'release': {
+        const { releaseContent } = await import('./gate.mjs');
+        ({ result, exitCode } = await releaseContent(db, opts, delegates.heldRuntime)); break;
+      }
+      case 'held-close': result = await store.closeHeld(db, { submissionId: Number(required(opts.submission, '--submission')), target,
+        actor: required(actorFor(opts), '--actor'), reason: required(opts.reason, '--reason') }); break;
+      case 'held-expire': result = await cadence.expireHeld(db, { target, actor: required(actorFor(opts), '--actor'), now: new Date((delegates.heldRuntime?.deps?.clock ?? Date.now)()) }); break;
       case 'gate': { const gateContent=delegates.gateContent ?? (await import('./gate.mjs')).gateContent; ({result,exitCode}=await gateContent(db,opts)); break; }
       case 'deploy': { const deployContent=delegates.deployContent ?? (await import('./deploy.mjs')).deployContent; ({result,exitCode}=await deployContent(db,opts)); break; }
       case 'unpublish': case 'rollback': {

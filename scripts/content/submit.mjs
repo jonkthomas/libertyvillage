@@ -22,7 +22,7 @@ import { fromFile, keyOf, recordSha, registry, serialize } from './canonical.mjs
 import { roundupCoverageErrors, ROUNDUP_COVERAGE_MAX_KEYS, validateRecord } from './validate.mjs';
 import { createSubmission, getSubmission, readLive, resolveAssets, ValidationError } from './store.mjs';
 import { prepareImages } from './images.mjs';
-import { discoveryIntentState, validTopicRetirement } from '../automation/topic-queue.mjs';
+import { checkTopicGroundability, discoveryIntentState, validTopicRetirement } from '../automation/topic-queue.mjs';
 
 const MANUAL_DATASETS = Object.freeze(['businesses', 'posts', 'buildings', 'neighborhoods', 'services', 'topics', 'guide-hub']);
 export const BLOG_LIVE_MAX_AGE_MS = 36 * 60 * 60 * 1000;
@@ -727,8 +727,8 @@ function draftLinksNotLive(post, live) {
 // posts/services/topics added later cannot unbind it; links the draft uses must
 // still be live. After submit the hero is a verified /media asset owned by the
 // image pipeline, so the gate passes checkImage:false.
-export function blogDraftBindingErrors(post, pack, { live = {}, imagePaths = [], now, checkImage = true } = {}) {
-  const { errors } = checkDraftAgainstPack(post, pack, { businesses: live.businesses ?? [], ...packInventory(pack), imagePaths, now });
+export function blogDraftBindingErrors(post, pack, { live = {}, imagePaths = [], now, checkImage = true, requireRealDate = false } = {}) {
+  const { errors } = checkDraftAgainstPack(post, pack, { businesses: live.businesses ?? [], ...packInventory(pack), imagePaths, now, requireRealDate });
   return [...errors.filter((error) => checkImage || error !== 'missing-or-invalid-hero-image'), ...draftLinksNotLive(post, live)]
     .slice(0, 20).map((error) => `blog draft is not bound to its source pack: ${error}`);
 }
@@ -740,6 +740,13 @@ function workspaceBlogImages(root) {
 
 async function blogSourcePackContext({ db, opts, live, clock, idempotencyKey, draftItems, root }) {
   const pack = readSourcePack(opts.sourcePack);
+  if (opts.hold) {
+    const ground = checkTopicGroundability({ title: pack.topic, kind: 'blog', businesses: live.businesses,
+      livePosts: live.posts, services: live.services, guides: live.topics });
+    if (!ground.ok) throw new ValidationError(`held intent not eligible: ${ground.reason}`);
+    const attempt = (await db.query('select intent_fingerprint from content.cadence_attempts where idempotency_key=$1 and target=$2', [idempotencyKey, db.target])).rows[0];
+    if (attempt?.intent_fingerprint !== ground.fingerprint) throw new ValidationError('held intent does not match its cadence attempt');
+  }
   // Business claims re-verify against live records; inventory is the pack's own
   // (live link targets are checked by blogDraftBindingErrors).
   const checked = verifySourcePack(pack, {
@@ -752,7 +759,7 @@ async function blogSourcePackContext({ db, opts, live, clock, idempotencyKey, dr
     if (!attempt || attempt.source_pack_digest !== pack.fingerprint) throw new ValidationError('blog source pack does not match its cadence attempt');
   }
   // The workspace draft (before /media conversion) must be the post this pack grounds.
-  const binding = blogDraftBindingErrors(draftItems?.[0]?.payload, pack, { live, imagePaths: workspaceBlogImages(root), now: new Date(clock()) });
+  const binding = blogDraftBindingErrors(draftItems?.[0]?.payload, pack, { live, imagePaths: workspaceBlogImages(root), now: new Date(opts.hold?.releaseAt ?? clock()), requireRealDate: Boolean(opts.hold) });
   if (binding.length) throw new ValidationError(binding.join('; '));
   // Facts feed review/fixer evidence; the full verified pack re-binds every gate round.
   return { ...sourcePackFacts(pack), pack };
@@ -807,7 +814,7 @@ async function buildContext({ db, kind, opts, items, clock, idempotencyKey, live
   if (prior && opts.sourcePack && !prior.context?.sourcePack?.pack) throw new ValidationError('blog replay lacks its stored source pack');
   // The stored context (including verified pack facts) is immutable on replay.
   if (prior && opts.sourcePack) return prior.context;
-  const now = prior?.context?.now ?? new Date(clock()).toISOString();
+  const now = prior?.context?.now ?? new Date(opts.hold?.releaseAt ?? clock()).toISOString();
   return opts.sourcePack ? { now, sourcePack: await blogSourcePackContext({ db, opts, live, clock, idempotencyKey, draftItems, root }) } : { now };
 }
 
@@ -889,7 +896,7 @@ export async function submitContent(db, opts, { env = process.env, clock = Date.
   const created = await createSubmission(db, {
     kind, target: db.target, actor, idempotencyKey, baseSnapshotId: manifest.snapshot_id ?? null, context,
     items: images.items.map(({ dataset, key, op, payload, expectedLiveRev }) => ({ dataset, key, op, payload, expectedLiveRev })),
-    assets: images.assets, discoverySeen,
+    assets: images.assets, discoverySeen, hold: opts.hold ? { ...opts.hold, now: new Date(clock()) } : null,
   });
   let outItems = created.items;
   if (created.existing) {
