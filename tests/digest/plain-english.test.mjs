@@ -12,9 +12,9 @@ import {
   formatAdminSmokeAlert, formatGateError, formatCadenceAlert, formatStorageAlert,
 } from '../../scripts/content/notify.mjs';
 import { registry } from '../../scripts/content/canonical.mjs';
-import { alertFailure, alertText, SAFE_FAILURES } from '../../ops/exedev-runner/runner.mjs';
+import { alertFailure, alertText, SAFE_FAILURES, JOBS } from '../../ops/exedev-runner/runner.mjs';
 import { formatOrphanText, formatSlackText } from '../../scripts/automation/blocked-sentinel.mjs';
-import { classify, planPass } from '../../ops/ops-fixer/policy.mjs';
+import { ALLOWLIST, ESCALATE, classify, planPass } from '../../ops/ops-fixer/policy.mjs';
 
 const dirname = path.dirname(fileURLToPath(import.meta.url));
 const realShaped = () => {
@@ -100,6 +100,32 @@ test('transient news network failures retain their actionable automatic-retry st
   model.runs.list = [];
   assert.equal(execSummary(model).problems, '1 issue this week, being retried automatically.');
   assert.equal(execSummary(model).ask, 'Nothing needs you this week.');
+});
+
+test('the digest never calls a class "retried automatically" that the fixer policy escalates', () => {
+  // Drift guard: derived from the real policy, so a newly escalated code whose digest text
+  // does not hand it to the fix-it agent (or mark it needs-you) fails here.
+  const codes = new Set([...KNOWN_CODES, ...SAFE_FAILURES, ...Object.keys(ALLOWLIST), ...ESCALATE,
+    'blog-lint:some-future-rule', 'no terminal event (killed/timeout/reboot?)', 'unknown-failure']);
+  for (const reason of codes) for (const job of [...Object.keys(JOBS), 'refresh', 'manual']) {
+    const code = normalizeCode(reason);
+    if (classify(code.startsWith('blog-lint:') ? 'blog-lint' : code, job).decision !== 'escalate') continue;
+    const e = explain(reason);
+    assert.ok(e.needsYou || !e.known || e.escalated, `${job}: ${reason} is escalated by the fixer but the digest counts it as retried`);
+  }
+});
+
+test('escalated classes (fix-it agent reviews them) are "being investigated", never "retried automatically"', () => {
+  const model = realShaped();
+  model.runs.list = [];
+  for (const reason of [...ESCALATE, 'refresh-error', 'unknown-failure']) {
+    model.failures = [{ job: 'weekly-blog', target: 'production', startedAt: '2026-10-25T15:00:00.000Z', reason, file: 'fixture' }];
+    const expected = explain(reason).needsYou ? 'needs you' : 'being investigated';
+    assert.equal(execSummary(model).problems, `1 issue this week, ${expected}.`, reason);
+    for (const text of [slackMessage(model), renderHtml(model)]) assert.doesNotMatch(text, /being retried automatically/, reason);
+  }
+  model.failures = [{ job: 'news', target: 'production', startedAt: '2026-10-25T15:00:00.000Z', reason: 'cli-network', file: 'fixture' }];
+  assert.equal(execSummary(model).problems, '1 issue this week, being retried automatically.');
 });
 
 test('lint sub-codes get a specific cause; an unseen lint rule keeps the generic one', () => {

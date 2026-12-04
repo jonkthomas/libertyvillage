@@ -464,6 +464,8 @@ export function explain(raw) {
     cause: detail ? `The draft ${detail}, so our automatic fact check rejected it.` : entry.cause,
     impact: entry.impact, action: entry.action,
     needsYou: entry.needsYou === true,
+    // Handed to the fix-it agent, not retried: the digest must not call it "retried automatically".
+    escalated: entry.action === FIX_IT,
     link: LINKS.digest,
   };
 }
