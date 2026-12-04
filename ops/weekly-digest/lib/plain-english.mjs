@@ -125,7 +125,7 @@ const ENTRIES = {
   'news model technical failure': {
     title: 'News generation had a technical failure',
     cause: 'The news writer could not finish its model step.',
-    impact: NO_CHANGE, action: 'Inspect the private news run receipt and restore the failed provider or model step.',
+    impact: NO_CHANGE, action: 'Inspect the private news run receipt and restore the failed provider or model step.', needsYou: true,
   },
   'cli-server': {
     title: 'Content database had a server error',

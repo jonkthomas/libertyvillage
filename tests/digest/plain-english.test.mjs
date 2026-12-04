@@ -14,6 +14,7 @@ import {
 import { registry } from '../../scripts/content/canonical.mjs';
 import { alertFailure, alertText, SAFE_FAILURES } from '../../ops/exedev-runner/runner.mjs';
 import { formatOrphanText, formatSlackText } from '../../scripts/automation/blocked-sentinel.mjs';
+import { classify, planPass } from '../../ops/ops-fixer/policy.mjs';
 
 const dirname = path.dirname(fileURLToPath(import.meta.url));
 const realShaped = () => {
@@ -64,6 +65,41 @@ test('unavailable gate models explain the publication stop and configuration rep
   model.runs.list = [];
   assert.equal(execSummary(model).problems, '1 issue this week, needs you.');
   assert.match(execSummary(model).ask, /update.*review model/i);
+});
+
+test('news model failures request investigation instead of promising an automatic retry', () => {
+  const code = 'news model technical failure';
+  const explanation = explain(code);
+  assert.equal(explanation.needsYou, true);
+  assert.match(explanation.action, /Inspect the private news run receipt/);
+  assert.deepEqual(classify(code, 'news'), { decision: 'ignore' });
+  const failure = { job: 'news', target: 'production', slot: 'fixture', startedAt: '2026-10-25T15:00:00.000Z', reason: code, error: code, outcome: 'failure', file: 'news-failure' };
+  assert.deepEqual(planPass({ runs: [failure], now: '2026-10-26T12:00:00.000Z', enabledJobs: ['news'] }), { records: [], act: null });
+  const model = realShaped();
+  model.failures = [failure];
+  model.runs.list = [];
+  assert.equal(execSummary(model).problems, '1 issue this week, needs you.');
+  assert.match(execSummary(model).ask, /inspect the private news run receipt/);
+  for (const text of [slackMessage(model), renderHtml(model)]) {
+    assert.match(text, /1 issue this week, needs you\./);
+    assert.match(text, /[Ii]nspect the private news run receipt/);
+    assert.doesNotMatch(text, /retried automatically|tries again/);
+  }
+
+  model.runs.list = [{ ...failure, outcome: 'success', startedAt: '2026-10-26T09:00:00.000Z', file: 'news-success' }];
+  assert.equal(execSummary(model).problems, '1 issue this week, resolved.');
+  assert.equal(execSummary(model).ask, 'Nothing needs you this week.');
+});
+
+test('transient news network failures retain their actionable automatic-retry status', () => {
+  const code = 'cli-network';
+  assert.equal(classify(code, 'news').action, 'rerun-job');
+  assert.equal(explain(code).needsYou, false);
+  const model = realShaped();
+  model.failures = [{ job: 'news', target: 'production', slot: 'fixture', startedAt: '2026-10-25T15:00:00.000Z', reason: code, file: 'news-network' }];
+  model.runs.list = [];
+  assert.equal(execSummary(model).problems, '1 issue this week, being retried automatically.');
+  assert.equal(execSummary(model).ask, 'Nothing needs you this week.');
 });
 
 test('lint sub-codes get a specific cause; an unseen lint rule keeps the generic one', () => {
