@@ -22,7 +22,7 @@ import {
   fetchLedgerOnVm, fetchVmLogs, fetchVmQueue, fetchSitemap, fetchTitles, fetchGsc, gscDelta, vmExec, VM_HOST,
   fetchVmFixerActions, fetchFixItIssues, fetchWeeklyOutputOnVm,
 } from './lib/fetchers.mjs';
-import { loadMacRoute, deliverDigest, appendMacStage } from './lib/mac-delivery.mjs';
+import { loadMacRoute, deliverDigest, appendMacStage, sendHermes } from './lib/mac-delivery.mjs';
 import { deliverIncident } from './lib/incidents.mjs';
 
 const HOME = os.homedir();
@@ -189,7 +189,8 @@ async function main() {
     if (!slackOk) {
       notes.push('Slack delivery failed or unknown; inspect delivery receipts before replay.');
       // One short failure incident, never a second full digest.
-      await deliverIncident({ incident, stateFile: path.join(INSTALL_DIR, 'health-state/incidents.json'), webhook: route.LV_MAC_SLACK_WEBHOOK_URL, now: now.toISOString() });
+      await deliverIncident({ incident, stateFile: path.join(INSTALL_DIR, 'health-state/incidents.json'), webhook: route.LV_MAC_SLACK_WEBHOOK_URL,
+        hermes: route.LV_MAC_HERMES_FALLBACK === '1' ? sendHermes : undefined, now: now.toISOString() });
     }
   }
 
