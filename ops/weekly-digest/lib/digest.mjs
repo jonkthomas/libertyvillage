@@ -394,7 +394,7 @@ export function problemGroups(failures, runs = []) {
   for (const f of Array.isArray(failures) ? failures : []) {
     const e = explain(f.reason);
     const key = e.title;
-    const g = groups.get(key) ?? { title: e.title, cause: e.cause, impact: e.impact, action: e.action, needsYou: e.needsYou, known: e.known, link: e.link, count: 0, live: 0, open: 0, where: [] };
+    const g = groups.get(key) ?? { title: e.title, cause: e.cause, impact: e.impact, action: e.action, needsYou: e.needsYou, known: e.known, escalated: e.escalated, link: e.link, count: 0, live: 0, open: 0, where: [] };
     g.count += 1;
     const fixed = resolvedLater(f, Array.isArray(runs) ? runs : []);
     if (!fixed) g.open += 1;
@@ -461,8 +461,9 @@ export function execSummary(model) {
   const open = groups.filter((g) => g.open > 0);
   const cats = [
     [groups.length - open.length, 'resolved', 'resolved'],
-    [open.filter((g) => g.known && !g.needsYou).length, 'being retried automatically', 'being retried automatically'],
-    [open.filter((g) => !g.known).length, 'being investigated', 'being investigated'],
+    [open.filter((g) => g.known && !g.needsYou && !g.escalated).length, 'being retried automatically', 'being retried automatically'],
+    // Unknown codes and codes whose text hands them to the fix-it agent (the fixer escalates them) are not retried.
+    [open.filter((g) => !g.needsYou && (!g.known || g.escalated)).length, 'being investigated', 'being investigated'],
     [open.filter((g) => g.known && g.needsYou).length, 'needs you', 'need you'],
   ].filter(([n]) => n > 0);
   const n = groups.length;
