@@ -125,7 +125,7 @@ const ENTRIES = {
   'news model technical failure': {
     title: 'News generation had a technical failure',
     cause: 'The news writer could not finish its model step.',
-    impact: NO_CHANGE, action: 'Inspect the private news run receipt and restore the failed provider or model step.',
+    impact: NO_CHANGE, action: 'Inspect the private news run receipt and restore the failed provider or model step.', needsYou: true,
   },
   'cli-server': {
     title: 'Content database had a server error',
@@ -464,6 +464,8 @@ export function explain(raw) {
     cause: detail ? `The draft ${detail}, so our automatic fact check rejected it.` : entry.cause,
     impact: entry.impact, action: entry.action,
     needsYou: entry.needsYou === true,
+    // Handed to the fix-it agent, not retried: the digest must not call it "retried automatically".
+    escalated: entry.action === FIX_IT,
     link: LINKS.digest,
   };
 }
