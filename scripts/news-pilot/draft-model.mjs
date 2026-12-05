@@ -554,6 +554,7 @@ export function buildDraftPrompt({
  * @param {string} args.system
  * @param {string} args.userText
  * @param {number} [args.maxTokens]
+ * @param {string} [args.reasoningEffort] - OpenRouter reasoning effort when explicitly requested.
  * @param {number} [args.timeoutMs]
  * @param {typeof fetch} [args.fetchFn]
  */
@@ -562,6 +563,7 @@ export async function generateDraftWithModel({
   system,
   userText,
   maxTokens = 4500,
+  reasoningEffort,
   timeoutMs = 120_000,
   fetchFn = globalThis.fetch,
 }) {
@@ -592,6 +594,7 @@ export async function generateDraftWithModel({
       headers: provider.headers || {},
       fetchFn,
       providerId: provider.id,
+      reasoningEffort,
     });
   }
   if (provider.api === 'google-generate-content') {
@@ -704,6 +707,7 @@ async function callOpenAiCompletions({
   headers,
   fetchFn,
   providerId,
+  reasoningEffort,
 }) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -719,6 +723,7 @@ async function callOpenAiCompletions({
         model,
         max_tokens: maxTokens,
         temperature: 0.2,
+        ...(providerId === 'openrouter' && reasoningEffort ? { reasoning: { effort: reasoningEffort } } : {}),
         // DeepSeek's current flash-backed chat alias intermittently emits
         // non-JSON tool markers in a plain-text probe. Its JSON-object mode
         // keeps the independent critic's probe and findings parseable without

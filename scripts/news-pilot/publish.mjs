@@ -622,6 +622,7 @@ export async function runPublish(args, deps = {}) {
     system: prompt.system,
     userText: prompt.userText,
     maxTokens: args.maxTokens || 12_000,
+    reasoningEffort: 'low',
     fetchFn: deps.modelFetchFn,
   });
   writeJson(path.join(outDir, 'model-response-meta.json'), {
