@@ -36,6 +36,23 @@ test('default news HTTP writer path permits calls within fixed limits: 12000 wri
   assert.equal(WRITER_MAX_TOKENS, 12_000);
   assert.deepEqual(calls.map(({ request }) => request.max_tokens), [12_000, 7000, 7000]);
   assert.ok(calls[0].url.startsWith('https://openrouter.ai/'));
+  assert.deepEqual(calls[0].request.reasoning, { effort: 'low' });
+  assert.ok(calls.slice(1).every(({ request }) => request.reasoning === undefined));
+});
+
+test('OpenRouter reviewer probes and both reviews request low reasoning through the shared news adapter', async (t) => {
+  const calls = transport(t, (request) => request.max_tokens === 256 ? { ok: true } :
+    request.messages[0].content.includes('reviewer') ? { findings: [] } : draft);
+  const selected = await selectRoundupReviewer({ author: reviewer, env: {},
+    resolve: async (_env, { prefer }) => prefer === 'openrouter' ? author : { ok: false },
+  });
+  const result = await writeRoundup({ units }, { resolved: reviewer, reviewer: selected });
+  assert.equal(result.modelCalls, 3);
+  assert.deepEqual(calls.map(({ request }) => request.max_tokens), [256, 12_000, 7000, 7000]);
+  assert.equal(calls.filter(({ url }) => url.startsWith('https://openrouter.ai/')).length, 3);
+  for (const { url, request } of calls) {
+    assert.deepEqual(request.reasoning, url.startsWith('https://openrouter.ai/') ? { effort: 'low' } : undefined);
+  }
 });
 
 test('default writer transport permits six calls then refuses a seventh before HTTP', async (t) => {
@@ -62,6 +79,7 @@ test('default reason transport shares six existing 9000-token calls across batch
   assert.equal(result.modelCalls, 6);
   assert.equal(calls.length, 6);
   assert.ok(calls.every(({ request }) => request.max_tokens === 9000));
+  assert.ok(calls.every(({ request }) => request.reasoning?.effort === 'low'));
   assert.equal(result.excluded.filter((item) => item.reason === 'reason-budget').length, 5);
 });
 

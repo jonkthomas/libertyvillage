@@ -65,7 +65,7 @@ export async function selectRoundupReviewer({ author, env = process.env, callMod
     try {
       assertRoundupModelProvider(selected);
       const probe = await callModel({ resolved: selected, system: 'Return only valid JSON with quoted keys: {"ok":true}.',
-        userText: '{}', maxTokens: 256, timeoutMs: Math.min(20_000, remaining) });
+        userText: '{}', maxTokens: 256, reasoningEffort: 'low', timeoutMs: Math.min(20_000, remaining) });
       if (probe.ok && parseModelJson(probe.text).value?.ok === true) return selected;
     } catch { /* failed probe: try another distinct provider, never reuse it */ }
   }
@@ -73,7 +73,7 @@ export async function selectRoundupReviewer({ author, env = process.env, callMod
 }
 
 async function jsonCall(callModel, resolved, system, user, maxTokens = 7000) {
-  const result = await callModel({ resolved, system, userText: JSON.stringify(user), maxTokens, timeoutMs: 90_000 });
+  const result = await callModel({ resolved, system, userText: JSON.stringify(user), maxTokens, reasoningEffort: 'low', timeoutMs: 90_000 });
   if (!result?.ok) throw new Error(`roundup_model_failed:${result?.error || 'unknown'}`);
   const parsed = parseModelJson(result.text);
   if (!parsed.ok) throw new Error('roundup_model_invalid_json');

@@ -133,7 +133,7 @@ export async function reasonRoundupSignals(signals, { env = process.env, resolve
       records: (s.records || []).map((r) => ({ recordId: r.recordId, text: r.text, typed: r.typed })) }));
     const request = { resolved: model, system: SYSTEM,
       userText: JSON.stringify({ referenceNow: now, referenceDateToronto, signals: input }).slice(0, 32_000),
-      maxTokens: REASON_MAX_TOKENS };
+      maxTokens: REASON_MAX_TOKENS, reasoningEffort: 'low' };
     const attempt = async () => {
       const remaining = deadline - Date.now();
       if (remaining < 180_000) return { ok: false, error: 'model-deadline' };
