@@ -2108,13 +2108,13 @@ export function runWeeklyRoundup({ target, slot, request = {}, deps }) {
 
 // The runner is installed standalone (/usr/local/libexec), so trusted helpers are
 // loaded from the pinned, freshly checked-out repo, never from scratch.
-async function trustedModules(root) {
+export async function trustedModules(root) {
   const load = (rel) => import(pathToFileURL(path.join(root, rel)).href);
-  const [cadence, queue, pack, evidence, roundup, roundupMode, validate, redirectModule, roundupCensus] = await Promise.all([
+  const [cadence, queue, pack, evidence, roundup, roundupMode, validate, redirectModule] = await Promise.all([
     load('scripts/content/cadence.mjs'), load('scripts/automation/topic-queue.mjs'), load('scripts/automation/blog-source-pack.mjs'),
     load('scripts/news-pilot/roundup-evidence.mjs'), load('scripts/news-pilot/roundup.mjs'),
     load('scripts/content/roundup-mode.mjs'), load('scripts/content/validate.mjs'),
-    load('scripts/content/redirects.mjs'), load('scripts/news-pilot/roundup-census.mjs'),
+    load('scripts/content/redirects.mjs'),
   ]);
   const redirects = await redirectModule.siteRedirects();
   return {
@@ -2125,7 +2125,6 @@ async function trustedModules(root) {
     buildSourcePack: pack.buildSourcePack, verifySourcePack: pack.verifySourcePack, canonicalJson: pack.canonicalJson, checkDraftAgainstPack: pack.checkDraftAgainstPack,
     roundupPackDigest: evidence.roundupPackDigest, isoWeekOf: roundup.isoWeekOf, roundupSlug: roundup.roundupSlug,
     roundupPublication: roundupMode.ROUNDUP_PUBLICATION, roundupCoverageErrors: validate.roundupCoverageErrors,
-    summarizeRoundupCensus: roundupCensus.summarizeRoundupCensus,
   };
 }
 
@@ -2352,7 +2351,12 @@ async function runJob(job, target, slot, request, log, notifications = {}) {
     if (resumed.code === 3) throw new Error('publish or propagation pending');
     return { id: null };
   }
-  if (job === 'weekly-roundup') return runWeeklyRoundup({ target, slot, request, deps: await cadenceDeps(job, target, slot, log, notifications) });
+  if (job === 'weekly-roundup') {
+    const deps = await cadenceDeps(job, target, slot, log, notifications);
+    const { summarizeRoundupCensus } = await import(pathToFileURL(path.join(repo, 'scripts/news-pilot/roundup-census.mjs')).href);
+    deps.modules.summarizeRoundupCensus = summarizeRoundupCensus;
+    return runWeeklyRoundup({ target, slot, request, deps });
+  }
   if (job === 'october-blog-backfill') {
     const deps = await cadenceDeps('weekly-blog', target, slot, log, notifications);
     deps.onBackfillExhausted = (label) => (notifications.backfillExhausted ??= []).push(label);

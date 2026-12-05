@@ -5,12 +5,32 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { JOBS, acceptGeneratedOutput, alertFailure, alertText, assertTarget, childEnv, changedPaths, classifyCliFailure, command, copyGenerated, copyScratchTree, failureReason, gateDiagnostic, generatedPathsForTransfer, hasOneNewBlogPost, allowedGeneratedPath, seoCodeSuggestionPath, readScratchHead, slotKey, sourceEnv, trustedEnv, generatorEnv } from '../../ops/exedev-runner/runner.mjs';
+import { JOBS, acceptGeneratedOutput, alertFailure, alertText, assertTarget, childEnv, changedPaths, classifyCliFailure, command, copyGenerated, copyScratchTree, failureReason, gateDiagnostic, generatedPathsForTransfer, hasOneNewBlogPost, allowedGeneratedPath, seoCodeSuggestionPath, readScratchHead, slotKey, sourceEnv, trustedEnv, generatorEnv, trustedModules } from '../../ops/exedev-runner/runner.mjs';
 import { GATE_MODEL, GATE_MODEL_FALLBACKS } from '../../scripts/automation/constants.mjs';
 
 const dirname = path.dirname(fileURLToPath(import.meta.url));
 const owned = path.resolve(dirname, '../../ops/exedev-runner');
 const read = (name) => fs.readFileSync(path.join(owned, name), 'utf8');
+
+test('shared cadence helpers load from a pinned tree without the roundup census module', async (t) => {
+  const root = path.resolve(owned, '../..');
+  const scratch = path.join(root, '.pi/scratch/lv-roundup-fable-fix');
+  fs.mkdirSync(scratch, { recursive: true });
+  const tree = fs.mkdtempSync(path.join(scratch, 'pinned-tree-'));
+  t.after(() => fs.rmSync(tree, { recursive: true, force: true }));
+  // Copy real helper code and its local dependencies, as a pinned checkout
+  // would provide them, deliberately excluding the new roundup-only file.
+  fs.cpSync(path.join(root, 'scripts'), path.join(tree, 'scripts'), {
+    recursive: true, filter: (file) => path.basename(file) !== 'roundup-census.mjs',
+  });
+  fs.cpSync(path.join(root, 'lib'), path.join(tree, 'lib'), { recursive: true });
+  assert.equal(fs.existsSync(path.join(tree, 'scripts/news-pilot/roundup-census.mjs')), false);
+  const modules = await trustedModules(tree);
+  for (const name of ['weekStartUtc', 'checkTopicGroundability', 'buildSourcePack', 'verifySourcePack', 'roundupPackDigest'])
+    assert.equal(typeof modules[name], 'function', name);
+  assert.equal(modules.roundupPublication.production, 'census-only');
+  assert.equal(Object.hasOwn(modules, 'summarizeRoundupCensus'), false);
+});
 
 test('regular UTC jobs retain approved schedules; proposed roundup timer stays disabled pending activation', () => {
   assert.equal(JOBS['weekly-roundup'].calendar, null);
