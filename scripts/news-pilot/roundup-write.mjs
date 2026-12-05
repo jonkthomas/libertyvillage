@@ -5,6 +5,7 @@ import { evidenceStatesClock, roundupCoverageFromPack } from './roundup-verify.m
 import { roundupSlug } from './roundup.mjs';
 import { lintPost } from '../blog-lint.mjs';
 import { voiceWarningEvent } from '../lib/lv-voice-lint.mjs';
+import { assertRoundupModelProvider } from '../content/roundup-mode.mjs';
 
 const unsafeImpact = /\b(?:crowd(?:s|ing)?|congestion|detours?|traffic disruption|parking restrictions?|road closures?)\b/i;
 const unsafeCopy = /\b(?:crime|murder|stabbing|robbery|election|candidate|vote for)\b/i;
@@ -62,8 +63,9 @@ export async function selectRoundupReviewer({ author, env = process.env, callMod
     const remaining = deadline - Date.now();
     if (remaining <= 0) break;
     try {
+      assertRoundupModelProvider(selected);
       const probe = await callModel({ resolved: selected, system: 'Return only valid JSON with quoted keys: {"ok":true}.',
-        userText: '{}', maxTokens: 256, timeoutMs: Math.min(20_000, remaining) });
+        userText: '{}', maxTokens: 256, reasoningEffort: 'low', timeoutMs: Math.min(20_000, remaining) });
       if (probe.ok && parseModelJson(probe.text).value?.ok === true) return selected;
     } catch { /* failed probe: try another distinct provider, never reuse it */ }
   }
@@ -71,7 +73,7 @@ export async function selectRoundupReviewer({ author, env = process.env, callMod
 }
 
 async function jsonCall(callModel, resolved, system, user, maxTokens = 7000) {
-  const result = await callModel({ resolved, system, userText: JSON.stringify(user), maxTokens, timeoutMs: 90_000 });
+  const result = await callModel({ resolved, system, userText: JSON.stringify(user), maxTokens, reasoningEffort: 'low', timeoutMs: 90_000 });
   if (!result?.ok) throw new Error(`roundup_model_failed:${result?.error || 'unknown'}`);
   const parsed = parseModelJson(result.text);
   if (!parsed.ok) throw new Error('roundup_model_invalid_json');
@@ -91,6 +93,9 @@ const validRiskFinding = (finding, known) => findingObject(finding) && known.has
 
 /** Writer budget (§9.2): reviewer probes count inside the six-call writer ceiling. */
 export const WRITER_MAX_CALLS = 6;
+// Daily news uses this same generateDraftWithModel transport and 12,000-token
+// writer ceiling (publish.mjs). Reviews retain jsonCall's existing 7,000 cap.
+export const WRITER_MAX_TOKENS = 12_000;
 
 const FACT_REVIEW_SYSTEM = 'Independent fact reviewer. Return ONLY strict RFC 8259 JSON with double-quoted keys and strings: {"findings":[{"unitId":"...","sentence":"...","problem":"unsupported|wrong-date|wrong-place|overclaim|missing-attribution","fix":"..."}]}. An empty array is valid. Compare each statement against its unit.subject, verified unit.when, unit.verdict locality, evidence quotes and typed fields (unitId is an opaque key, not evidence); feed dates and location are verified typed facts even if not literal quote text. Every other detail, for example a time, format, scarcity, programme, league, activity or relationship between a venue and operator, must be stated in the same unit evidence quotes or typed fields: flag it as unsupported even if plausible. If unit.when has no startTime, any stated hour is unsupported; a quoted hours line is not an event start unless the quote says so. No new sources.';
 const RISK_REVIEW_SYSTEM = 'Independent locality, private-person, impact and tone reviewer. Assess named people in EACH quoted record and draft; a private individual includes a resident’s home, finances, relationships, health, victimhood or opinions. Return ONLY strict RFC 8259 JSON with double-quoted keys and strings: {"findings":[{"unitId":"...","person":"...","problem":"private-individual|wrong-place|unsupported-impact|wrong-date|tone","fix":"..."}]}. An empty array is valid. Flag crime/election and ungrounded impact too.';
@@ -102,14 +107,17 @@ export async function writeRoundup(pack, { env = process.env, resolved, reviewer
   if (!units.length) throw new Error('roundup_no_units');
   const author = resolved || await resolveModelProvider(env);
   if (!author.ok) throw new Error(`roundup_writer_unavailable:${author.error}`);
+  assertRoundupModelProvider(author);
   let modelCalls = 0;
   const countingCall = async (args) => {
     modelCalls += 1;
     if (modelCalls > WRITER_MAX_CALLS) throw new Error('roundup_writer_failed:writer-budget');
+    assertRoundupModelProvider(args.resolved);
     return callModel(args);
   };
   const critic = reviewer || await selectRoundupReviewer({ author, env, callModel: countingCall, deadline });
   if (!critic.ok || critic.provider.id === author.provider.id) throw new Error('roundup_independent_reviewer_unavailable');
+  assertRoundupModelProvider(critic);
   const material = units.map(compact);
   const known = new Set(units.map((unit) => unit.identityKey));
   const cappedCall = (args) => {
@@ -162,18 +170,18 @@ export async function writeRoundup(pack, { env = process.env, resolved, reviewer
     const retryUnits = shapeUnits.map(compact);
     const revised = await jsonCall(cappedCall, author,
       `Resolve inherited lint (${lintCodes.join('; ')}): remove or rewrite the flagged business-attributed specifics using only the supplied verified evidence. ${instructions}`,
-      { draft: current, units: retryUnits }, 9000);
+      { draft: current, units: retryUnits }, WRITER_MAX_TOKENS);
     const shape = checkRoundupDraft(revised, shapeUnits);
     if (shape.length) throw new Error(`roundup_writer_failed:${shape.join(',')}`);
     lintCodes = draftLintCodes(revised);
     if (lintCodes.length) throw new Error(`roundup_writer_failed:${lintCodes.join(',')}`);
     return revised;
   };
-  let draft = await jsonCall(cappedCall, author, instructions, { units: material }, 9000);
+  let draft = await jsonCall(cappedCall, author, instructions, { units: material }, WRITER_MAX_TOKENS);
   const findings = [];
   let errors = checkRoundupDraft(draft, units);
   if (errors.length) {
-    draft = await jsonCall(cappedCall, author, `Repair only these deterministic errors: ${errors.join(', ')}. ${instructions}`, { draft, units: material }, 9000);
+    draft = await jsonCall(cappedCall, author, `Repair only these deterministic errors: ${errors.join(', ')}. ${instructions}`, { draft, units: material }, WRITER_MAX_TOKENS);
     errors = checkRoundupDraft(draft, units);
     if (errors.length) throw new Error(`roundup_writer_failed:${errors.join(',')}`);
   }
@@ -184,7 +192,7 @@ export async function writeRoundup(pack, { env = process.env, resolved, reviewer
   if (!Array.isArray(fact?.findings) || !fact.findings.every((finding) => validFactFinding(finding, known)))
     throw new Error('roundup_fact_review_invalid');
   findings.push({ round: 1, findings: fact.findings });
-  if (fact.findings.length) draft = await jsonCall(cappedCall, author, `Revise only flagged sentences; keep IDs and all other text. ${instructions}`, { draft, findings: fact.findings, units: material }, 9000);
+  if (fact.findings.length) draft = await jsonCall(cappedCall, author, `Revise only flagged sentences; keep IDs and all other text. ${instructions}`, { draft, findings: fact.findings, units: material }, WRITER_MAX_TOKENS);
   errors = checkRoundupDraft(draft, units);
   if (errors.length) throw new Error(`roundup_writer_failed:${errors.join(',')}`);
   draft = await ensureLintClean(draft, units);
@@ -218,7 +226,7 @@ export async function writeRoundup(pack, { env = process.env, resolved, reviewer
     if (!safeUnits.length) throw new Error('roundup_writer_failed:all-units-refused');
     const safeKnown = new Set(safeUnits.map((unit) => unit.identityKey));
     const safeMaterial = () => safeUnits.map(compact);
-    draft = await jsonCall(cappedCall, author, instructions, { units: safeMaterial() }, 9000);
+    draft = await jsonCall(cappedCall, author, instructions, { units: safeMaterial() }, WRITER_MAX_TOKENS);
     errors = checkRoundupDraft(draft, safeUnits);
     if (errors.length) throw new Error(`roundup_writer_failed:${errors.join(',')}`);
     draft = await ensureLintClean(draft, safeUnits);
@@ -243,7 +251,7 @@ export async function writeRoundup(pack, { env = process.env, resolved, reviewer
   }
   if (risk.findings.some((f) => f?.problem !== 'private-individual')) {
     draft = await jsonCall(cappedCall, author, `Revise only flagged sentences; preserve surviving IDs. ${instructions}`,
-      { draft, findings: risk.findings, units: safeUnits.map(compact) }, 9000);
+      { draft, findings: risk.findings, units: safeUnits.map(compact) }, WRITER_MAX_TOKENS);
   }
   draft = { ...draft, units: (draft.units || []).filter((entry) => !refused.has(entry.unitId)) };
   errors = checkRoundupDraft(draft, safeUnits);
