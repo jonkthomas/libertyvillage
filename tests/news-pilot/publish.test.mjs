@@ -22,6 +22,7 @@ import {
   runPublish,
 } from '../../scripts/news-pilot/publish.mjs';
 import { createLocalImageExists, runDateIso } from '../../scripts/news-pilot/draft-validate.mjs';
+import { MODEL_PROVIDERS } from '../../scripts/news-pilot/draft-model.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '../..');
@@ -387,6 +388,40 @@ test('zero qualifying stories exits successfully (0 published is success)', asyn
   assert.equal(result.published, 0);
   assert.equal(result.status, 'no_eligible_candidate');
   assert.ok(fs.existsSync(path.join(outDir, 'result.json')));
+});
+
+test('NEWS publisher requests low OpenRouter reasoning within the existing output cap', async (t) => {
+  const root = makeTempRoot();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const provider = MODEL_PROVIDERS.find((entry) => entry.id === 'openrouter');
+  const requests = [];
+  const result = await runPublish({
+    root,
+    run: path.join(root, '.news-pilot/runs/t'),
+    out: path.join(root, 'out'),
+    now: new Date(NOW).toISOString(),
+    dryRun: true,
+    vault: '/dev/null',
+  }, {
+    env: {},
+    log: { log() {}, error() {} },
+    loadRunArtifact: () => ({ candidates: [baseCandidate()] }),
+    buildEvidencePack: async () => evidencePack(),
+    resolveModelProvider: async () => ({ ok: true, provider, apiKey: 'synthetic-test-key' }),
+    modelFetchFn: async (url, { body }) => {
+      requests.push({ url, body: JSON.parse(body) });
+      return Response.json({ choices: [{ message: { content: '' } }] });
+    },
+  });
+
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, 'https://openrouter.ai/api/v1/chat/completions');
+  assert.equal(requests[0].body.model, 'z-ai/glm-5.3-flash');
+  assert.equal(requests[0].body.max_tokens, 12_000);
+  assert.deepEqual(requests[0].body.reasoning, { effort: 'low' });
+  assert.equal(result.status, 'validation_failed');
+  assert.equal(result.error, 'empty_model_text');
+  assert.equal(result.published, 0);
 });
 
 test('corroboration rebuilds actual evidence and repeats the unchanged gates', async (t) => {
