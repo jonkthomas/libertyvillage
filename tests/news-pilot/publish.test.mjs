@@ -419,9 +419,130 @@ test('NEWS publisher requests low OpenRouter reasoning within the existing outpu
   assert.equal(requests[0].body.model, 'z-ai/glm-5.3-flash');
   assert.equal(requests[0].body.max_tokens, 12_000);
   assert.deepEqual(requests[0].body.reasoning, { effort: 'low' });
+  const prompt = JSON.parse(requests[0].body.messages.find((message) => message.role === 'user').content);
+  const ctaContract = prompt.requiredStructure.frontmatterFields.exploreCta;
+  assert.match(ctaContract, /optional/i);
+  assert.match(ctaContract, /complete \{label, href, description\} object with nonempty strings/i);
+  assert.match(ctaContract, /href must exactly equal a provided allowedInternalLinks href/i);
+  assert.match(ctaContract, /existing detail page/i);
+  assert.match(ctaContract, /root\/index destinations are forbidden/i);
+  assert.match(ctaContract, /never invent a URL or slug/i);
+  assert.match(ctaContract, /omit this field when composing the original draft if no relevant supported allowedInternalLinks destination exists/i);
+  const ctaHint = prompt.outputJsonSchemaHint.post.exploreCta;
+  assert.deepEqual(Object.keys(ctaHint).sort(), ['description', 'href', 'label']);
+  assert.match(ctaHint.label, /nonempty string/i);
+  assert.match(ctaHint.description, /nonempty string/i);
+  assert.match(ctaHint.href, /exact provided allowedInternalLinks href for an existing detail page/i);
+  assert.match(ctaHint.href, /omit entire optional exploreCta object.*original draft.*no relevant supported destination/i);
+  assert.match(prompt.requiredStructure.frontmatterFields.image, /MUST be null/);
   assert.equal(result.status, 'validation_failed');
   assert.equal(result.error, 'empty_model_text');
   assert.equal(result.published, 0);
+});
+
+test('optional NEWS CTA preserves refusal gates and verified fallback through the real publisher', async (t) => {
+  const cases = [
+    { name: 'complete root CTA refuses before fallback', href: '/blog', code: 'validation_failed' },
+    { name: 'unsafe CTA refuses before fallback', href: 'javascript:alert(1)', code: 'validation_failed' },
+    { name: 'unknown detail CTA refuses before fallback', href: '/blog/unknown-post', code: 'validation_failed' },
+    { name: 'exact supplied detail CTA reaches verified fallback', href: '/blog/existing-post' },
+    { name: 'originally absent CTA with no suggestions reaches verified fallback' },
+    { name: 'valid detail CTA without verified fallback refuses', href: '/blog/existing-post', fallback: false, code: 'image_required' },
+    { name: 'absent CTA without verified fallback refuses', fallback: false, code: 'image_required' },
+  ];
+  for (const scenario of cases) {
+    await t.test(scenario.name, async (t) => {
+      const root = makeTempRoot(scenario.fallback !== false);
+      t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+      const postsFile = path.join(root, 'data/posts.json');
+      if (scenario.href) {
+        const posts = JSON.parse(fs.readFileSync(postsFile, 'utf8'));
+        posts[0].title = 'Liberty Village park design';
+        fs.writeFileSync(postsFile, JSON.stringify(posts));
+      }
+      const before = fs.readFileSync(postsFile, 'utf8');
+      const candidate = baseCandidate();
+      const run = path.join(root, '.news-pilot/runs/t');
+      fs.writeFileSync(path.join(run, 'candidates.json'), JSON.stringify({ candidates: [candidate] }));
+      const post = samplePost();
+      if (scenario.href) {
+        post.exploreCta = { label: 'Explore the park', href: scenario.href, description: 'Read about the park in Liberty Village.' };
+      }
+      const requests = [];
+      const imageChecks = [];
+      const imageExists = createLocalImageExists(root);
+      let sourceCalls = 0;
+      const out = path.join(root, 'out');
+      const result = await runPublish({ root, run, out, now: new Date(NOW).toISOString(), dryRun: true, vault: '/dev/null' }, {
+        env: {}, log: { log() {}, error() {} },
+        fetchFn: async (url, options) => {
+          assert.equal(url, candidate.canonicalUrl);
+          assert.equal(options.guardPublicHttp, true);
+          sourceCalls++;
+          return { ok: true, status: 200, contentType: 'text/html', rawText: `<article>
+            <h1>${candidate.title}</h1>
+            <p>The City of Toronto shortlisted five design teams for a new park at 34 Hanna Avenue in Liberty Village.</p>
+            <p>Residents near Hanna Avenue will get new open space. The park design competition advances with five shortlisted teams.</p>
+          </article>` };
+        },
+        resolveModelProvider: async () => ({ ok: true, provider: MODEL_PROVIDERS.find((entry) => entry.id === 'openrouter'), apiKey: 'synthetic-test-key' }),
+        modelFetchFn: async (url, { body }) => {
+          assert.equal(url, 'https://openrouter.ai/api/v1/chat/completions');
+          requests.push(JSON.parse(body));
+          return Response.json({ choices: [{ message: { content: JSON.stringify({
+            post,
+            newsArticleStructuredData: { '@context': 'https://schema.org', '@type': 'NewsArticle', headline: post.title, datePublished: RUN_DATE, dateModified: RUN_DATE },
+          }) } }] });
+        },
+        // Observe disk checks while retaining the actual local-image verifier.
+        imageExists: (image) => { imageChecks.push(image); return imageExists(image); },
+      });
+      assert.equal(sourceCalls, 1);
+      assert.equal(requests.length, 1, 'no model retry');
+      assert.equal(requests[0].model, 'z-ai/glm-5.3-flash');
+      assert.equal(requests[0].max_tokens, 12_000);
+      assert.deepEqual(requests[0].reasoning, { effort: 'low' });
+      const prompt = JSON.parse(requests[0].messages.find((message) => message.role === 'user').content);
+      assert.deepEqual(prompt.allowedInternalLinks.map((link) => link.href), scenario.href ? ['/blog/existing-post'] : []);
+      const read = (file) => JSON.parse(fs.readFileSync(path.join(out, file), 'utf8'));
+      const validation = read('validation-report.json');
+      assert.equal(result.published, 0);
+      assert.equal(result.tregFallbackCalls, 0);
+      assert.equal(fs.readFileSync(postsFile, 'utf8'), before, 'dry run preserves every fixture post');
+      if (scenario.code) {
+        assert.equal(result.status, 'not_publish_ready');
+        assert.equal(result.ready.code, scenario.code);
+        const draft = read('draft.json').post;
+        assert.deepEqual(draft.exploreCta, post.exploreCta, 'no CTA stripping or rewriting');
+        assert.equal(draft.image, null);
+        assert.equal(fs.existsSync(path.join(out, 'final-validation-report.json')), false);
+        assert.equal(fs.existsSync(path.join(out, 'post.json')), false);
+        if (scenario.code === 'validation_failed') {
+          assert.deepEqual(validation.failures.map((failure) => failure.code), ['explore_cta_invalid']);
+          assert.deepEqual(imageChecks, [], 'invalid CTA stops before any fallback attempt');
+        } else {
+          assert.equal(validation.ok, true);
+          assert.deepEqual(validation.failures, []);
+          assert.ok(imageChecks.includes(AUTO_PUBLISH_CONFIG.neutralFallbackImage));
+        }
+      } else {
+        assert.equal(validation.ok, true);
+        assert.equal(validation.publishReady, false);
+        assert.deepEqual(validation.humanGates.map((gate) => gate.code), ['image_required_for_publish']);
+        assert.equal(result.status, 'dry_run_publish');
+        assert.equal(result.wouldPublish, 1);
+        assert.equal(result.imageSource, 'neutral_fallback');
+        assert.equal(result.image, AUTO_PUBLISH_CONFIG.neutralFallbackImage);
+        assert.ok(imageExists(result.image));
+        assert.deepEqual(read('post.json').exploreCta, post.exploreCta);
+        const final = read('final-validation-report.json');
+        assert.equal(final.ok, true);
+        assert.equal(final.publishReady, true);
+        assert.deepEqual(final.failures, []);
+        assert.deepEqual(final.humanGates, []);
+      }
+    });
+  }
 });
 
 test('corroboration rebuilds actual evidence and repeats the unchanged gates', async (t) => {
