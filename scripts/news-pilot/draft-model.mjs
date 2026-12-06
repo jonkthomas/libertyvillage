@@ -477,7 +477,7 @@ export function buildDraftPrompt({
         author: 'LibertyVillage.co',
         image: 'MUST be null (human supplies image later). Never invent an image path or URL.',
         crossLinks: 'optional {type:"service"|"guide", slug, label?}[]',
-        exploreCta: 'optional {label, href, description}; href must be an existing internal /blog|/guide|/best|/directory|/buildings path',
+        exploreCta: 'OPTIONAL: omit this field when composing the original draft if no relevant supported allowedInternalLinks destination exists. If included, supply a complete {label, href, description} object with nonempty strings; href must exactly equal a provided allowedInternalLinks href for an existing detail page. Root/index destinations are forbidden; never invent a URL or slug.',
       },
       contentMustInclude: [
         'Answer-first framing near the top (may mirror answerBlock in prose)',
@@ -535,6 +535,11 @@ export function buildDraftPrompt({
         relatedTopics: ['string'],
         relatedPosts: ['string'],
         author: 'LibertyVillage.co',
+        exploreCta: {
+          label: 'nonempty string',
+          href: 'exact provided allowedInternalLinks href for an existing detail page (never a root/index destination or invented URL/slug); omit entire optional exploreCta object from the original draft if no relevant supported destination exists',
+          description: 'nonempty string',
+        },
       },
       newsArticleStructuredData: { '@context': 'https://schema.org', '@type': 'NewsArticle' },
       citations: [{ claim: 'string', sourceUrl: 'string' }],
