@@ -21,8 +21,9 @@ import {
   parsePublishArgs,
   runPublish,
 } from '../../scripts/news-pilot/publish.mjs';
-import { createLocalImageExists, runDateIso } from '../../scripts/news-pilot/draft-validate.mjs';
-import { MODEL_PROVIDERS } from '../../scripts/news-pilot/draft-model.mjs';
+import { createLocalImageExists, runDateIso, normalizeModelDraftPayload } from '../../scripts/news-pilot/draft-validate.mjs';
+import { validateRecord } from '../../scripts/content/validate.mjs';
+import { MODEL_PROVIDERS, parseModelJson } from '../../scripts/news-pilot/draft-model.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '../..');
@@ -418,6 +419,7 @@ test('NEWS publisher requests low OpenRouter reasoning within the existing outpu
   assert.equal(requests[0].url, 'https://openrouter.ai/api/v1/chat/completions');
   assert.equal(requests[0].body.model, 'z-ai/glm-5.3-flash');
   assert.equal(requests[0].body.max_tokens, 12_000);
+  assert.deepEqual(requests[0].body.response_format, { type: 'json_object' });
   assert.deepEqual(requests[0].body.reasoning, { effort: 'low' });
   const prompt = JSON.parse(requests[0].body.messages.find((message) => message.role === 'user').content);
   const ctaContract = prompt.requiredStructure.frontmatterFields.exploreCta;
@@ -446,6 +448,7 @@ test('optional NEWS CTA preserves refusal gates and verified fallback through th
     { name: 'unsafe CTA refuses before fallback', href: 'javascript:alert(1)', code: 'validation_failed' },
     { name: 'unknown detail CTA refuses before fallback', href: '/blog/unknown-post', code: 'validation_failed' },
     { name: 'exact supplied detail CTA reaches verified fallback', href: '/blog/existing-post' },
+    { name: 'flat draft keeps review metadata out of the stored post', flat: true },
     { name: 'originally absent CTA with no suggestions reaches verified fallback' },
     { name: 'valid detail CTA without verified fallback refuses', href: '/blog/existing-post', fallback: false, code: 'image_required' },
     { name: 'absent CTA without verified fallback refuses', fallback: false, code: 'image_required' },
@@ -490,7 +493,7 @@ test('optional NEWS CTA preserves refusal gates and verified fallback through th
           assert.equal(url, 'https://openrouter.ai/api/v1/chat/completions');
           requests.push(JSON.parse(body));
           return Response.json({ choices: [{ message: { content: JSON.stringify({
-            post,
+            ...(scenario.flat ? { ...post, citations: [], ungroundedRiskNotes: [] } : { post }),
             newsArticleStructuredData: { '@context': 'https://schema.org', '@type': 'NewsArticle', headline: post.title, datePublished: RUN_DATE, dateModified: RUN_DATE },
           }) } }] });
         },
@@ -534,7 +537,10 @@ test('optional NEWS CTA preserves refusal gates and verified fallback through th
         assert.equal(result.imageSource, 'neutral_fallback');
         assert.equal(result.image, AUTO_PUBLISH_CONFIG.neutralFallbackImage);
         assert.ok(imageExists(result.image));
-        assert.deepEqual(read('post.json').exploreCta, post.exploreCta);
+        const stored = read('post.json');
+        assert.deepEqual(stored.exploreCta, post.exploreCta);
+        const checked = validateRecord('posts', stored.slug, stored);
+        assert.equal(checked.ok, true, JSON.stringify(checked.errors));
         const final = read('final-validation-report.json');
         assert.equal(final.ok, true);
         assert.equal(final.publishReady, true);
@@ -778,4 +784,20 @@ test('categorical rejects do not starve an eligible story behind the cap', async
   assert.equal(result.passedPrefilter, 1);
   assert.equal(result.passedEvidence, 1);
   assert.equal(result.tregFallbackCalls, 0);
+});
+
+test('news review metadata never travels inside the submitted post', () => {
+  const post = { ...samplePost(), unknownField: 'still subject to validation' };
+  const review = { newsArticleStructuredData: { '@type': 'NewsArticle' }, citations: [{ claim: 'test' }], ungroundedRiskNotes: ['review'] };
+  const flat = { ...post, ...review };
+  for (const payload of [flat, { post: flat }, { post, ...review }]) {
+    assert.deepEqual(normalizeModelDraftPayload(payload), { ok: true, post, ...review });
+  }
+  assert.deepEqual(flat, { ...post, ...review });
+});
+
+test('escaped array delimiters still fail closed without repairing the article', () => {
+  const result = parseModelJson(String.raw`{"tags":[\"news\", \"local\"]}`);
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'json_parse_failed');
 });

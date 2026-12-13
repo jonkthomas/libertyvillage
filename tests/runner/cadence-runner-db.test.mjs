@@ -14,7 +14,7 @@ import { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 import { CADENCE, classifyCliFailure, command, parseJson, runWeeklyBlog, runWeeklyRoundup, runOctoberBackfill, contentCli, runCadencePreflight } from '../../ops/exedev-runner/runner.mjs';
 import { spawnSync } from 'node:child_process';
-import { hasTestDb, publishDirect, seededDb } from '../content/fixtures/content-db.mjs';
+import { hasTestDb, publishDirect, seededDb, seedRecords } from '../content/fixtures/content-db.mjs';
 import { topicKey } from '../../scripts/automation/topic-queue.mjs';
 import { buildSourcePack, canonicalJson } from '../../scripts/automation/blog-source-pack.mjs';
 import { weekStartUtc } from '../../scripts/content/cadence.mjs';
@@ -84,7 +84,17 @@ test('E2E preflight: stalled PG handshake is logged, one real 45s wait recovers;
 const queueEntry = (title) => ({ key: topicKey('blog', title, 'blog/auto-'), kind: 'blog', title, source: 'gsc', rationale: 'runner e2e', addedAt: '2026-09-01T00:00:00.000Z', attempts: 0, branchPrefix: 'blog/auto-' });
 
 async function addQueue(db, titles, tag) {
-  const seeded = await publishDirect(db, { idempotencyKey: `queue:${tag}`, items: titles.map((title) => { const payload = queueEntry(title); return { dataset: 'topic-queue', key: payload.key, payload }; }) });
+  const items = titles.map((title) => { const payload = queueEntry(title); return { dataset: 'topic-queue', key: payload.key, payload }; });
+  // The generic word "spots" no longer qualifies a business as lunch evidence.
+  if (titles.includes('Lunch Spots')) {
+    const template = seedRecords().businesses[0];
+    for (const slug of ['fixture-lunch-east', 'fixture-lunch-west']) {
+      items.push({ dataset: 'businesses', key: slug, payload: {
+        ...template, slug, name: slug, description: 'Serves lunch daily.', tags: ['lunch'],
+      } });
+    }
+  }
+  const seeded = await publishDirect(db, { idempotencyKey: `queue:${tag}`, items });
   await db.query('update content.submissions set deploy_requested_at=now(),smoke_passed_at=now(),notified_at=now() where id=$1', [seeded.submissionId]);
 }
 
