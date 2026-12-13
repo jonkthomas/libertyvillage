@@ -413,3 +413,16 @@ test('question words alone cannot qualify businesses as evidence', async () => {
   const supported = await discover([...unrelated, ...matching]);
   assert.deepEqual(growthHints(supported).localEvidence.map(row => row.recordId), matching.map(row => row.slug));
 });
+
+test('GSC superlatives and generic place descriptions cannot supply haircut evidence', async () => {
+  const businesses = [1, 2].flatMap(n => [
+    syntheticBusiness('restaurants', n, 'A good place for a meal.'),
+    syntheticBusiness('barbers', n, 'Haircuts by appointment.'),
+  ]);
+  for (const query of ['Where can I get a good haircut in Liberty Village?', 'What is the best place for a haircut in Liberty Village?']) {
+    const found = await syntheticDiscovery({ businesses, gscDiscover: async () => candidatesFromGsc([{ query, impressions: 20 }]) });
+    const result = await admitTopics({ version: 1, topics: [] }, found, { businesses, now: supplyNow });
+    assert.deepEqual(growthHints(result.added.find(row => row.source === 'gsc')).localEvidence.map(row => row.recordId),
+      ['synthetic-barbers-1', 'synthetic-barbers-2'], query);
+  }
+});

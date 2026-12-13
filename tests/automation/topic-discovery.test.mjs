@@ -136,7 +136,7 @@ test('PR #115 discovery titles are geo-qualified and deduplicated by stable inte
 // Keep the positive dedupe cases grounded without relying on a match for “what”.
 const winterActivities = [1, 2].map(n => ({
   slug: `winter-activities-${n}`, name: `Winter activities ${n}`, category: 'recreation',
-  description: 'There are fun things to do here in winter, including indoor skating.',
+  description: 'There are fun things for kids to do here in winter, including indoor skating.',
   address: `${n} Synthetic Street, Toronto`,
 }));
 
@@ -211,7 +211,7 @@ test('every place-to-live wording collapses to one livability topic; other inten
     { kind: 'blog', title: 'How Much Is Rent In Liberty Village, Toronto?', source: 'serpapi', rationale: 'PAA' },
     { kind: 'blog', title: 'Where Should I Live In Liberty Village, Toronto?', source: 'serpapi', rationale: 'PAA' },
     { kind: 'blog', title: 'Is Liberty Village, Toronto Worth Visiting?', source: 'serpapi', rationale: 'PAA' },
-  ]);
+  ], { businesses: [...directory, ...winterActivities] });
   assert.deepEqual(controls.added.map((entry) => entry.title), [
     'Is Liberty Village Safe To Live?',
     'Is Liberty Village A Good Place For Kids?',
