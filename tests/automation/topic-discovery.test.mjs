@@ -178,6 +178,7 @@ test('published paraphrases are not queued; distinct intents also need directory
   const result = await appendDiscoveredTopics({ version: 1, topics: [] }, [
     { kind: 'blog', title: 'Is Liberty Village, Toronto A Nice Area?', source: 'serpapi', rationale: 'PAA' },
     { kind: 'blog', title: 'Is Liberty Village, Toronto Safe?', source: 'serpapi', rationale: 'PAA' },
+    { kind: 'blog', title: 'How Much Does It Cost To Live In Liberty Village, Toronto?', source: 'serpapi', rationale: 'PAA' },
     { kind: 'blog', title: 'How Expensive Is Liberty Village, Toronto?', source: 'serpapi', rationale: 'PAA' },
     { kind: 'blog', title: 'Is Liberty Village, Toronto Walkable?', source: 'serpapi', rationale: 'PAA' },
     { kind: 'blog', title: 'Is Liberty Village, Toronto Good For Families?', source: 'serpapi', rationale: 'PAA' },
@@ -189,7 +190,7 @@ test('published paraphrases are not queued; distinct intents also need directory
     'What Is The Best Place To Eat In Liberty Village, Toronto?',
     'What To Do In Liberty Village In Winter?',
   ]);
-  assert.equal(result.rejected['insufficient-directory-evidence'], 3, 'directory facts do not establish safety, neighbourhood cost or walkability');
+  assert.equal(result.rejected['insufficient-directory-evidence'], 4, 'directory facts do not establish safety, neighbourhood cost or walkability');
 });
 
 test('every place-to-live wording collapses to one livability topic; other intents stay distinct', async () => {
@@ -286,7 +287,7 @@ test('unsupported GSC themes stay out while PostHog titles retain their source',
   });
 
   assert.deepEqual(result.added.map((entry) => entry.title), [
-    'Beard services at barbers',
+    'Beard services at barbers in Liberty Village, Toronto',
   ]);
   assert.deepEqual(result.added.map((entry) => entry.source), ['implicit-discovery']);
   assert.match(result.added[0].rationale, /^PostHog landing\nGrowth hints: /);

@@ -28,7 +28,8 @@ import {
 } from './recovery.mjs';
 import { writeOutput } from './github.mjs';
 import { KIND_POLICIES } from './constants.mjs';
-import { buildSourcePack, DIRECTORY_FACETS, SEASONAL_PROMPTS } from './blog-source-pack.mjs';
+import { extractReferencedBusinesses } from '../lib/referenced-businesses.mjs';
+import { buildSourcePack, directoryTopicPremises, DIRECTORY_FACETS, SEASONAL_PROMPTS } from './blog-source-pack.mjs';
 import { pageFromUrl } from '../content/refresh.mjs';
 import { refreshBindingRecord } from '../lib/refresh-pages.mjs';
 import { GROWTH_HINT, growthHints, topicSupplyMetadata, withTopicSupplyMetadata, isTopicRetirementUpdate } from '../lib/topic-retirement.mjs';
@@ -365,6 +366,9 @@ function canonicalizeEmbeddedLocality(title) {
 function normalizeDiscovery(discovery) {
   const title = String(discovery?.title ?? '').trim();
   if (!title) return discovery;
+  if (discovery.kind === 'seo' && discovery.source === 'implicit-discovery' && !/\bliberty village\b/i.test(title)) {
+    return { ...discovery, title: /\btoronto\b/i.test(title) ? `${title} (Liberty Village)` : `${title} in Liberty Village, Toronto` };
+  }
   if (discovery.source === 'gsc') {
     const editorial = gscEditorialTitle(title);
     return editorial ? { ...discovery, title: editorial } : null;
@@ -464,6 +468,8 @@ export function checkTopicGroundability({ title, kind, businesses = [], livePost
   if (!editorialTitle || /^liberty village[?!.,:;]*$/i.test(editorialTitle) || placeCount > 1 || /\btoronto\s+toronto\b/i.test(cleaned)
     || /\bliberty village\s*,?\s*toronto\b/i.test(editorialTitle)
     || /\btoronto\s+liberty village\b/i.test(editorialTitle)) return reject('malformed geo suffix');
+  // Business records cannot establish a household's cost of living.
+  if (/\b(?:cost of living|costs? to live|expensive (?:is it )?to live)\b/i.test(editorialTitle)) return reject('insufficient-directory-evidence');
   if (OUTSIDE_PLACES.test(editorialTitle)) return reject('outside Liberty Village');
   // Directory facts cannot establish an event's occurrence or date. Those
   // premises belong to the official-evidence news path, never this blog lane.
@@ -564,6 +570,7 @@ export function rankTopicCandidates(candidates, weights = []) {
 
 export function localEvidenceHints(entry, businesses = [], { publishedPosts = [], services = [], guides = [], now = new Date() } = {}) {
   let sources;
+  let candidates = businesses.filter(liveBusiness);
   if (entry.kind === 'seo') {
     const hints = { ...growthHints(entry), ...entry.growth };
     if (typeof hints.url !== 'string' || !hints.url || OUTSIDE_PLACES.test(entry.title)) return [];
@@ -575,15 +582,20 @@ export function localEvidenceHints(entry, businesses = [], { publishedPosts = []
     if (!target) return [];
     const targetKeys = [target.slug.replace(/-/g, ' '), refreshBindingRecord(target, page.dataset).title].flatMap(existingIntentKeys);
     if (!existingIntentKeys(entry.title).some(key => targetKeys.includes(key))) return [];
-    if (page.dataset === 'businesses') {
+    // Slug keywords alone can match incidental mentions on unrelated listings.
+    if (page.dataset === 'services') {
+      candidates = candidates.filter(record => record.category === target.slug);
+    } else if (page.dataset === 'businesses') {
       const facts = verbatimFacts(target);
       if (!facts.length) return [];
       sources = [{ id: target.slug, name: target.name, provenance: { dataset: 'businesses', recordSlug: target.slug, capturedAt: iso(now) },
         claims: facts.map(({ field, value }) => ({ field, verbatim: value })) }];
+    } else if (!directoryTopicPremises(entry.title).length) {
+      candidates = extractReferencedBusinesses(target, candidates);
     }
   }
   if (!sources) {
-    const built = buildSourcePack({ topic: entry.title, businesses: businesses.filter(liveBusiness), now });
+    const built = buildSourcePack({ topic: entry.title, businesses: candidates, now });
     if (!built.ok || !built.pack.sources.some(source => source.claims.length)) return [];
     sources = built.pack.sources;
   }
@@ -743,7 +755,7 @@ export function directoryTopicCandidates({ businesses = [], services = [], now =
   });
 }
 
-export async function discoverTopics({ now = new Date(), publishedPosts = loadPublishedPosts(), businesses, services = [], guides = loadPublishedPosts(path.join(path.dirname(queuePath()), 'topics.json')), weights,
+export async function discoverTopics({ blogOnly = false, now = new Date(), publishedPosts = loadPublishedPosts(), businesses, services = [], guides = loadPublishedPosts(path.join(path.dirname(queuePath()), 'topics.json')), weights,
   gscDiscover = discoverFromGsc, posthogDiscover = discoverFromPosthog, serpDiscover = discoverFromSerpApi, onSourceStatus = () => {} } = {}) {
   const addedAt = iso(now);
   if (!businesses) {
@@ -770,8 +782,9 @@ export async function discoverTopics({ now = new Date(), publishedPosts = loadPu
   // these demand windows. No VM/Mac execution adapter is imported here.
   const directory = directoryTopicCandidates({ businesses, services, now, gscStatus });
   const seasonal = directoryTopicCandidates({ businesses, services, now, seasonal: true, gscStatus });
-  const [posthog, serp] = await Promise.all([posthogDiscover(), serpDiscover()]);
+  const [posthog, serp] = await Promise.all([blogOnly ? [] : posthogDiscover(), serpDiscover()]);
   return [gsc, directory, seasonal, posthog, serp].flatMap((group) => rankTopicCandidates(group, weights)).flatMap(({ growth, ...entry }) => {
+    if (blogOnly && entry.kind !== 'blog') return [];
     const editorial = normalizeDiscovery(entry);
     if (!editorial) return [];
     const localEvidence = localEvidenceHints({ ...editorial, growth }, businesses, { publishedPosts, services, guides, now });
@@ -966,6 +979,9 @@ export async function appendDiscoveredTopics(queue, discoveries, { publishedPost
   }
   const primaryPages = primaryIntentPages({ services, guides, publishedPosts, redirects });
   const eligibleQueue = (next.topics ?? []).filter((entry) => entry.kind !== 'blog' || evaluateTopicEligibility(entry, inventory).ok);
+  // Submit checks titles across all kinds, including retired rows.
+  const titleKey = title => String(title ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+  const seenTitles = new Set(next.topics.map(entry => titleKey(entry.title)));
   const seenIntents = new Set(eligibleQueue.map((entry) => (
     `${entry?.kind ?? ''}|${intentFingerprint(entry?.title)}`
   )));
@@ -1004,13 +1020,13 @@ export async function appendDiscoveredTopics(queue, discoveries, { publishedPost
     const fingerprint = `${normalized?.kind ?? ''}|${intentFingerprint(normalized?.title)}`;
     const near = `${normalized?.kind ?? ''}|${nearDuplicateKey(normalized?.title)}`;
     const semantic = normalized.kind === 'blog' ? existingIntentKeys(normalized.title) : [];
-    if (seenIntents.has(fingerprint) || seenNear.has(near) || semantic.some((key) => seenSemantic.has(key))) { reject('duplicate queue intent'); continue; }
+    if (seenTitles.has(titleKey(normalized.title)) || seenIntents.has(fingerprint) || seenNear.has(near) || semantic.some((key) => seenSemantic.has(key))) { reject('duplicate queue intent'); continue; }
     seenIntents.add(fingerprint);
     seenNear.add(near);
     for (const key of semantic) seenSemantic.add(key);
     const result = appendTopic(next, normalized);
     next = result.queue;
-    if (result.added) added.push(result.entry);
+    if (result.added) { seenTitles.add(titleKey(normalized.title)); added.push(result.entry); }
   }
   next.topics = [...next.topics].sort((a, b) => (Number(growthHints(b).score) || 0) - (Number(growthHints(a).score) || 0));
   return { queue: next, added, retired, rejected };
@@ -1066,6 +1082,7 @@ async function main() {
     return;
   }
   if (command === 'discover') {
+    if (Object.hasOwn(values, 'kind') && values.kind !== 'blog') throw new Error('expected --kind blog');
     const current = loadTopicQueue();
     // The trusted runner exports current LIVE DB records before this command.
     const dataDir = path.dirname(queuePath());
@@ -1078,7 +1095,7 @@ async function main() {
     let intents;
     try { intents = await discoveryIntentState(db, { now }); }
     finally { await db.close(); }
-    const discoveries = await discoverTopics({ businesses, services, now });
+    const discoveries = await discoverTopics({ businesses, services, now, blogOnly: values.kind === 'blog' });
     const result = await appendDiscoveredTopics(current, discoveries, {
       publishedPosts: loadPublishedPosts(),
       businesses, services, now, ...intents,
