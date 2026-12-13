@@ -155,8 +155,10 @@ test('discovery CLI reads live category inventory before persisting a new dentis
   const moduleUrl = new URL('../../scripts/automation/topic-queue.mjs', import.meta.url).href;
   const script = `
     import { fileURLToPath } from 'node:url';
-    globalThis.fetch = async () => ({ ok: true, json: async () => ({ related_questions: [{ question: 'Best dentists in Liberty Village 2026?' }] }) });
-    process.argv = [process.execPath, fileURLToPath(${JSON.stringify(moduleUrl)}), 'discover'];
+    globalThis.fetch = async url => String(url).includes('posthog.com')
+      ? { ok: true, json: async () => ({ results: [['/best/dentists', 5]] }) }
+      : ({ ok: true, json: async () => ({ related_questions: [{ question: 'Best dentists in Liberty Village 2026?' }] }) });
+    process.argv = [process.execPath, fileURLToPath(${JSON.stringify(moduleUrl)}), 'discover', ...process.argv.slice(1)];
     await import(${JSON.stringify(moduleUrl)});`;
   const env = { ...process.env, TOPIC_QUEUE_PATH: path.join(root, 'topic-queue.json'), SERPAPI_API_KEY: 'fixture-only' };
   for (const key of ['GOOGLE_APPLICATION_CREDENTIALS', 'CONTENT_DATABASE_URL', 'CONTENT_DATABASE_URL_UNPOOLED', 'POSTHOG_PERSONAL_API_KEY_LIBERTYVILLAGE', 'GITHUB_OUTPUT']) delete env[key];
@@ -168,7 +170,16 @@ test('discovery CLI reads live category inventory before persisting a new dentis
   assert.match(result.stdout, /added=0/);
   assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'topic-queue.json'))).topics.length, 0);
   assert.match(result.stderr, /intent already served.*\/best\/dentists/);
-  console.log('LIVE topic discovery CLI: added=0, persisted topics=0; intent already served by /best/dentists');
+  // Exercise the actual CLI parser with an eligible SEO landing on the same category.
+  const withAnalytics = { ...env, POSTHOG_PERSONAL_API_KEY_LIBERTYVILLAGE: 'fixture-only' };
+  const run = (...args) => spawnSync(process.execPath, ['--input-type=module', '-e', script, '--', ...args], { env: withAnalytics, encoding: 'utf8' });
+  const weekly = run('--kind', 'blog');
+  assert.equal(weekly.status, 0, weekly.stderr);
+  assert.deepEqual(JSON.parse(fs.readFileSync(env.TOPIC_QUEUE_PATH)).topics, []);
+  const mixed = run();
+  assert.equal(mixed.status, 0, mixed.stderr);
+  assert.deepEqual(JSON.parse(fs.readFileSync(env.TOPIC_QUEUE_PATH)).topics.map(row => [row.kind, row.title]), [['seo', 'Dentists in Liberty Village, Toronto']]);
+  console.log('LIVE discovery CLI: /best/dentists already serves blog intent, weekly added=0, standalone added one localized SEO row');
 });
 
 test('GSC poor-position high demand outranks well-ranked query; rising demand and missing page contribute', () => {
@@ -425,4 +436,40 @@ test('GSC superlatives and generic place descriptions cannot supply haircut evid
     assert.deepEqual(growthHints(result.added.find(row => row.source === 'gsc')).localEvidence.map(row => row.recordId),
       ['synthetic-barbers-1', 'synthetic-barbers-2'], query);
   }
+});
+
+test('weekly discovery excludes analytics SEO while standalone discovery localizes grounded landing titles', async () => {
+  const businesses = [1, 2].map(n => syntheticBusiness('bakeries', n, 'Sourdough and things to try.'));
+  const guide = { slug: 'things-to-do', title: 'Things to Do in Liberty Village', content: businesses.map(b => b.name).join(' and ') };
+  const landing = { kind: 'seo', title: 'Things To Do', source: 'implicit-discovery', rationale: 'Landing',
+    growth: { url: 'https://libertyvillage.co/guide/things-to-do' } };
+  let calls = 0;
+  const inventory = { businesses, guides: [guide], now: supplyNow, posthogDiscover: async () => { calls++; return [landing]; } };
+  const weekly = await syntheticDiscovery({ ...inventory, blogOnly: true });
+  assert.equal(calls, 0);
+  assert.ok(weekly.some(row => /Sourdough/.test(row.title)));
+  assert.ok(weekly.every(row => row.kind === 'blog'));
+  const scheduled = await syntheticDiscovery(inventory);
+  assert.equal(calls, 1);
+  const queue = { version: 1, topics: [] };
+  const seo = (await admitTopics(queue, scheduled, inventory)).added.find(row => row.kind === 'seo');
+  assert.equal(seo.title, 'Things To Do in Liberty Village, Toronto');
+  assert.equal(growthHints(seo).url, landing.growth.url);
+  assert.deepEqual(growthHints(seo).localEvidence.map(row => row.recordId), businesses.map(b => b.slug));
+  const existing = { ...seo, kind: 'blog', title: seo.title.toLowerCase(), key: topicKey('blog', seo.title, 'blog/auto-') };
+  assert.equal((await admitTopics({ ...queue, topics: [existing] }, [landing], inventory)).added.length, 0);
+  const unrelated = { ...inventory, guides: [{ ...guide, content: 'Other things to try.' }] };
+  assert.equal((await admitTopics(queue, [seo], unrelated)).added.length, 0);
+  assert.equal((await syntheticDiscovery(unrelated)).some(row => row.kind === 'seo'), false);
+});
+
+test('category landing evidence excludes incidental keyword matches outside the service', async () => {
+  const records = [1, 2].map(n => syntheticBusiness('banks', n, 'Local banks.'));
+  const unrelated = [1, 2].map(n => syntheticBusiness('barbers', n, 'Near banks.'));
+  const landing = { kind: 'seo', title: 'Banks', source: 'implicit-discovery', rationale: 'Landing',
+    growth: { url: 'https://libertyvillage.co/best/banks' } };
+  const inventory = { businesses: [...unrelated, ...records], services: [{ slug: 'banks', pluralName: 'Banks' }], now: supplyNow };
+  const rows = await admitTopics({ version: 1, topics: [] }, [landing], inventory);
+  assert.deepEqual(growthHints(rows.added[0]).localEvidence.map(row => row.recordId), records.map(b => b.slug));
+  assert.equal((await admitTopics({ version: 1, topics: [] }, [landing], { ...inventory, businesses: unrelated })).added.length, 0);
 });
