@@ -133,6 +133,13 @@ test('PR #115 discovery titles are geo-qualified and deduplicated by stable inte
   assert.deepEqual(crossRun.queue, priorRun.queue);
 });
 
+// Keep the positive dedupe cases grounded without relying on a match for “what”.
+const winterActivities = [1, 2].map(n => ({
+  slug: `winter-activities-${n}`, name: `Winter activities ${n}`, category: 'recreation',
+  description: 'There are fun things for kids to do here in winter, including indoor skating.',
+  address: `${n} Synthetic Street, Toronto`,
+}));
+
 // 2026-10-26 production topic-discovery: the gate rejected the whole submission
 // because these two PAA paraphrases were appended as separate topics.
 test('near-paraphrase PAA questions collapse to one topic before submission', async () => {
@@ -150,7 +157,7 @@ test('near-paraphrase PAA questions collapse to one topic before submission', as
     { kind: 'blog', title: 'What Is Liberty Village, Toronto Famous For?', source: 'serpapi', rationale: 'PAA' },
     { kind: 'blog', title: 'What Is There To Do In Liberty Village, Toronto?', source: 'serpapi', rationale: 'PAA' },
     { kind: 'blog', title: 'What Are Some Fun Things To Do In Liberty Village, Toronto?', source: 'serpapi', rationale: 'PAA' },
-  ]);
+  ], { businesses: [...directory, ...winterActivities] });
   assert.deepEqual(exact.added.map((entry) => entry.title), [
     'Is Liberty Village A Nice Area?',
     'What Is Liberty Village Known For?',
@@ -176,7 +183,7 @@ test('published paraphrases are not queued; distinct intents also need directory
     { kind: 'blog', title: 'Is Liberty Village, Toronto Good For Families?', source: 'serpapi', rationale: 'PAA' },
     { kind: 'blog', title: 'What Is The Best Place To Eat In Liberty Village, Toronto?', source: 'serpapi', rationale: 'PAA' },
     { kind: 'blog', title: 'What To Do In Liberty Village, Toronto In Winter?', source: 'serpapi', rationale: 'PAA' },
-  ], { publishedPosts });
+  ], { publishedPosts, businesses: [...directory, ...winterActivities] });
   assert.deepEqual(result.added.map((entry) => entry.title), [
     'Is Liberty Village Good For Families?',
     'What Is The Best Place To Eat In Liberty Village, Toronto?',
@@ -204,7 +211,7 @@ test('every place-to-live wording collapses to one livability topic; other inten
     { kind: 'blog', title: 'How Much Is Rent In Liberty Village, Toronto?', source: 'serpapi', rationale: 'PAA' },
     { kind: 'blog', title: 'Where Should I Live In Liberty Village, Toronto?', source: 'serpapi', rationale: 'PAA' },
     { kind: 'blog', title: 'Is Liberty Village, Toronto Worth Visiting?', source: 'serpapi', rationale: 'PAA' },
-  ]);
+  ], { businesses: [...directory, ...winterActivities] });
   assert.deepEqual(controls.added.map((entry) => entry.title), [
     'Is Liberty Village Safe To Live?',
     'Is Liberty Village A Good Place For Kids?',
@@ -270,15 +277,19 @@ test('a failing PostHog source is reported, never silent', async (t) => {
 test('unsupported GSC themes stay out while PostHog titles retain their source', async () => {
   const discoveries = [
     { kind: 'blog', title: 'Liberty Village Farmers Market', source: 'gsc', rationale: 'GSC top query' },
-    { kind: 'seo', title: 'Restaurants', source: 'implicit-discovery', rationale: 'PostHog landing' },
+    { kind: 'seo', title: 'Beard services at barbers', source: 'implicit-discovery', rationale: 'PostHog landing\nGrowth hints: ' + JSON.stringify({ url: 'https://libertyvillage.co/guide/beard-services-at-barbers' }) },
   ];
 
-  const result = await appendDiscoveredTopics({ version: 1, topics: [] }, discoveries);
+  const result = await appendDiscoveredTopics({ version: 1, topics: [] }, discoveries, {
+    businesses: [1, 2].map(n => ({ slug: `synthetic-barber-${n}`, name: `Synthetic barber ${n}`, category: 'barbers', description: 'Synthetic beard services.', address: `${n} Synthetic Street, Toronto` })),
+    guides: [{ slug: 'beard-services-at-barbers', title: 'Beard services at barbers in Liberty Village' }],
+  });
 
   assert.deepEqual(result.added.map((entry) => entry.title), [
-    'Restaurants',
+    'Beard services at barbers',
   ]);
-  assert.deepEqual(result.added.map((entry) => entry.rationale), ['PostHog landing']);
+  assert.deepEqual(result.added.map((entry) => entry.source), ['implicit-discovery']);
+  assert.match(result.added[0].rationale, /^PostHog landing\nGrowth hints: /);
 });
 
 test('topic-discovery is coordinator-gated but never a candidate-ladder kind', () => {

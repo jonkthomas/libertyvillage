@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { JOBS, command, generatorEnv, runNewsPublish, sourceEnv, summarizeNewsDecision, trustedEnv } from '../../ops/exedev-runner/runner.mjs';
+import { JOBS, command, failureReason, generatorEnv, runNewsPublish, sourceEnv, summarizeNewsDecision, trustedEnv } from '../../ops/exedev-runner/runner.mjs';
 
 test('news receipt preserves the final zero-publication reason and funnel without story content', () => {
   const receipt = summarizeNewsDecision({
@@ -73,7 +73,7 @@ test('treg token and cap reach only the news source process', () => {
   }
 });
 
-for (const [exit, errorCode] of [[3, 'no_model_credential'], [4, 'json_parse_failed']]) {
+for (const [exit, errorCode] of [[3, 'no_model_credential'], [4, 'json_parse_failed'], [5, 'write_failed']]) {
   test(`publisher exit ${exit} records its persisted decision and preserves command failure`, (t) => {
     const scratch = new URL('../../.pi/scratch/', import.meta.url);
     fs.mkdirSync(scratch, { recursive: true });
@@ -85,14 +85,15 @@ for (const [exit, errorCode] of [[3, 'no_model_credential'], [4, 'json_parse_fai
       assert.equal(script, 'scripts/news-pilot/publish.mjs');
       assert.equal(job, 'news');
       assert.ok(args.includes(`--out=${dir}`));
-      fs.writeFileSync(path.join(dir, 'result.json'), JSON.stringify({ published: 0, status: 'error', error: errorCode,
+      fs.writeFileSync(path.join(dir, 'result.json'), JSON.stringify({ published: 0, exitCode: exit, status: exit === 4 ? 'validation_failed' : 'error', error: errorCode,
         message: 'private candidate and credential details', evaluated: 1, tregFallbackCalls: 2 }));
       try { command(process.execPath, ['-e', `process.exit(${exit})`]); }
       catch (error) { commandFailure = error; throw error; }
     }), (error) => error === commandFailure);
     const receipt = JSON.parse(fs.readFileSync(log, 'utf8'));
+    assert.equal(failureReason(commandFailure), exit === 5 ? 'operational-error' : 'news model technical failure');
     assert.equal(receipt.event, 'news-decision');
-    assert.equal(receipt.errorCode, errorCode);
+    assert.equal(receipt.errorCode, exit === 5 ? 'other' : errorCode);
     assert.equal(receipt.discovered, 2);
     assert.equal(receipt.evaluated, 1);
     assert.equal(receipt.tregFallbackCalls, 2);

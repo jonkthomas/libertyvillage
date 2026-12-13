@@ -4,7 +4,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { candidatesFromGsc, rankTopicCandidates, localEvidenceHints, growthHints, appendDiscoveredTopics as admitTopics, discoverTopics, gscEditorialTitle, gscServedPage, checkTopicGroundability } from '../../scripts/automation/topic-queue.mjs';
+import { candidatesFromGsc, rankTopicCandidates, localEvidenceHints, growthHints, appendDiscoveredTopics as admitTopics, discoverTopics, gscEditorialTitle, gscServedPage, checkTopicGroundability, topicKey, validTopicRetirement, withTopicSupplyMetadata } from '../../scripts/automation/topic-queue.mjs';
+import { buildSourcePack, verifySourcePack, DIRECTORY_FACETS } from '../../scripts/automation/blog-source-pack.mjs';
+import { validateRecord } from '../../scripts/content/validate.mjs';
 import { testDb } from '../content/helpers/db.mjs';
 const directory = JSON.parse(fs.readFileSync(new URL('../../data/businesses.json', import.meta.url)));
 const appendDiscoveredTopics = (queue, discoveries, options = {}) => admitTopics(queue, discoveries, { businesses: directory, ...options });
@@ -146,6 +148,9 @@ test('discovery CLI reads live category inventory before persisting a new dentis
   fs.writeFileSync(path.join(root, 'posts.json'), '[]');
   fs.writeFileSync(path.join(root, 'topics.json'), '[]');
   fs.writeFileSync(path.join(root, 'services.json'), JSON.stringify([{ slug: 'dentists', name: 'Dentist', pluralName: 'Dentists' }]));
+  fs.writeFileSync(path.join(root, 'businesses.json'), JSON.stringify([1, 2].map(n => ({
+    ...syntheticBusiness('dentists', n, 'Synthetic dentist offering dental care in Liberty Village.'), live: true,
+  }))));
   fs.writeFileSync(path.join(root, 'topic-queue.json'), JSON.stringify({ version: 1, topics: [] }));
   const moduleUrl = new URL('../../scripts/automation/topic-queue.mjs', import.meta.url).href;
   const script = `
@@ -213,8 +218,8 @@ test('ranked demand survives existing near-duplicate filter with evidence in que
 });
 
 test('local hooks reuse directory names, exact street facts and supported real photo paths', () => {
-  const businesses = JSON.parse(fs.readFileSync(new URL('../../data/businesses.json', import.meta.url)));
-  const hints = localEvidenceHints({ title: 'Liberty Village restaurants' }, businesses);
+  const businesses = [1, 2].map(n => ({ ...syntheticBusiness('barbers', n, 'Synthetic beard services.'), image: `/images/synthetic-${n}.jpg` }));
+  const hints = localEvidenceHints({ title: 'Beard services at barbers in Liberty Village' }, businesses);
   assert.ok(hints.length > 0);
   for (const hint of hints) {
     const original = businesses.find((r) => r.slug === hint.recordId);
@@ -232,8 +237,10 @@ test('PostHog query executes and resulting candidate carries local hooks; error 
   delete process.env.GOOGLE_APPLICATION_CREDENTIALS; delete process.env.SERPAPI_API_KEY;
   process.env.POSTHOG_PERSONAL_API_KEY_LIBERTYVILLAGE = 'private-test-token';
   let request;
-  globalThis.fetch = async (url, options) => { request = JSON.parse(options.body); return { ok: true, json: async () => ({ results: [['/guide/restaurants', 20]] }) }; };
-  const found = await discoverTopics({ now: new Date('2026-10-26T10:00:00Z'), weights: [] });
+  globalThis.fetch = async (url, options) => { request = JSON.parse(options.body); return { ok: true, json: async () => ({ results: [['/guide/beard-services-at-barbers', 20]] }) }; };
+  const found = await discoverTopics({ now: new Date('2026-10-26T10:00:00Z'), weights: [], publishedPosts: [],
+    businesses: [1, 2].map(n => syntheticBusiness('barbers', n, 'Synthetic beard services.')),
+    guides: [{ slug: 'beard-services-at-barbers', title: 'Beard services at barbers in Liberty Village' }] });
   assert.match(request.query.query, /SELECT properties.landing_path/);
   const seo = found.filter((entry) => entry.kind === 'seo');
   assert.equal(seo.length, 1);
@@ -244,4 +251,178 @@ test('PostHog query executes and resulting candidate carries local hooks; error 
   assert.deepEqual(await discoverTopics({ weights: [], businesses: [] }), []);
   assert.equal(warnings.mock.callCount(), 2);
   for (const call of warnings.mock.calls) assert.doesNotMatch(call.arguments[0], /private-test-token|secret-host/);
+});
+
+const supplyNow = new Date('2026-12-06T12:00:00.000Z');
+const syntheticBusiness = (category, n, description) => ({
+  slug: `synthetic-${category}-${n}`, name: `Synthetic ${category} ${n}`, category, description,
+  address: `${n} Synthetic Street, Toronto`, hours: 'Daily', website: `https://synthetic-${category}-${n}.example`,
+});
+const syntheticDiscovery = (options) => discoverTopics({
+  now: supplyNow, publishedPosts: [], weights: [],
+  gscDiscover: async () => [], posthogDiscover: async () => [], serpDiscover: async () => [], ...options,
+});
+
+test('directory discovery attaches the same facet sources and verbatim premise facts through admission', async () => {
+  const unrelated = Array.from({ length: 5 }, (_, n) => syntheticBusiness('restaurants', n, 'Synthetic Italian dining.'));
+  const matching = [1, 2].map(n => ({ ...syntheticBusiness('barbers', n, 'Synthetic grooming appointments.'), proTip: 'Ask about beard services.' }));
+  const businesses = [...unrelated, ...matching];
+  const services = [{ slug: 'barbers', pluralName: 'Barbers' }];
+  const found = await syntheticDiscovery({ businesses, services });
+  const result = await admitTopics({ version: 1, topics: [] }, found, { businesses, services, now: supplyNow });
+  const beard = result.added.find(row => /\bbeard\b/i.test(row.title));
+  assert.ok(beard, 'the supported facet reaches the proposed submission');
+  const built = buildSourcePack({ topic: beard.title, businesses, now: supplyNow });
+  assert.equal(built.ok, true);
+  const hints = growthHints(beard).localEvidence;
+  assert.deepEqual(hints.map(row => row.recordId), built.pack.sources.map(row => row.id));
+  assert.match(beard.rationale, /2 matching records/);
+  for (const hint of hints) {
+    const source = built.pack.sources.find(row => row.id === hint.recordId);
+    assert.deepEqual(hint.provenance, source.provenance);
+    assert.ok(hint.facts.some(fact => fact.field === 'proTip' && fact.value === 'Ask about beard services.'));
+    assert.deepEqual(hint.facts, source.claims.map(({ field, verbatim }) => ({ field, value: verbatim })));
+  }
+  assert.ok(result.added.some(row => /Italian dining/.test(row.title)), 'unrelated supported facet is retained');
+  const reordered = await syntheticDiscovery({ businesses: [...unrelated].reverse().concat(matching), services });
+  const again = await admitTopics({ version: 1, topics: [] }, reordered, { businesses, services, now: supplyNow });
+  assert.deepEqual(growthHints(again.added.find(row => /\bbeard\b/i.test(row.title))).localEvidence, hints);
+  const insufficient = [unrelated[0], matching[0], { ...matching[1], live: false }];
+  assert.ok(!(await syntheticDiscovery({ businesses: insufficient })).some(row => /\bbeard\b/i.test(row.title)));
+  assert.equal((await admitTopics({ version: 1, topics: [] }, [beard], { businesses: insufficient, now: supplyNow })).added.length, 0);
+  const forged = structuredClone(built.pack);
+  forged.sources[0].claims[0].verbatim = 'Invented evidence';
+  assert.equal(verifySourcePack(forged, { businesses, now: supplyNow }).ok, false);
+  assert.equal(validateRecord('topic-queue', beard.key, { ...beard, key: 'wrong' }).ok, false);
+  console.log('LIVE synthetic discovery -> admission: 5 unrelated + 2 facet records => 2 matching hints with premise/provenance; reorder stable; insufficient and forged evidence refused');
+});
+
+test('directory evidence stays bounded without overstating selected sources', async () => {
+  const businesses = Array.from({ length: 15 }, (_, n) => syntheticBusiness('barbers', n, 'Synthetic beard services.'));
+  const found = await syntheticDiscovery({ businesses });
+  const result = await admitTopics({ version: 1, topics: [] }, found, { businesses, now: supplyNow });
+  assert.equal(result.added.length, 1);
+  const hints = growthHints(result.added[0]).localEvidence;
+  const built = buildSourcePack({ topic: result.added[0].title, businesses, now: supplyNow });
+  assert.equal(hints.length, 5);
+  assert.deepEqual(hints.map(row => row.recordId), built.pack.sources.slice(0, 5).map(row => row.id));
+  assert.match(result.added[0].rationale, /12 matching records/);
+});
+
+test('new analytics SEO needs an existing relevant target before joining the submission batch', async () => {
+  const businesses = [1, 2].map(n => syntheticBusiness('barbers', n, 'Synthetic beard services.'));
+  const title = 'Beard services at barbers in Liberty Village';
+  const guides = [{ slug: 'beard-services', title, description: 'Synthetic local barber guide.' }];
+  const supported = { kind: 'seo', title, source: 'implicit-discovery', rationale: 'Synthetic analytics landing',
+    growth: { url: 'https://libertyvillage.co/guide/beard-services', pageType: 'guide' } };
+  const unsupported = [
+    { ...supported, title: 'Synthetic activity', growth: {} },
+    { ...supported, growth: { url: 'https://libertyvillage.co/guide/unknown' } },
+    { ...supported, title: 'Synthetic activity in Liberty Village' },
+    { ...supported, growth: { url: 'https://elsewhere.example/guide/beard-services' } },
+  ];
+  const inventory = { businesses, guides, now: supplyNow };
+  const found = await syntheticDiscovery({ ...inventory, posthogDiscover: async () => [...unsupported, supported] });
+  assert.deepEqual(found.filter(row => row.kind === 'seo').map(row => row.title), [title]);
+  const admitted = await admitTopics({ version: 1, topics: [] }, found, inventory);
+  const seo = admitted.added.filter(row => row.kind === 'seo');
+  assert.equal(seo.length, 1);
+  assert.equal(seo[0].source, 'implicit-discovery');
+  assert.equal(growthHints(seo[0]).url, supported.growth.url);
+  assert.deepEqual(growthHints(seo[0]).localEvidence.map(row => row.recordId), businesses.map(row => row.slug));
+  const direct = unsupported.map(({ growth, ...row }) => ({ ...row, rationale: row.rationale + '\nGrowth hints: ' + JSON.stringify({ ...growth, localEvidence: growthHints(seo[0]).localEvidence }) }));
+  assert.equal((await admitTopics({ version: 1, topics: [] }, direct, inventory)).added.length, 0, 'direct proposals cannot bypass target validation with copied hints');
+  for (const overrides of [
+    { guides: [{ ...guides[0], live: false }] }, { guides: [{ ...guides[0], liveRev: 0 }] }, { guides: [{ ...guides[0], draft: true }] },
+    { businesses: [1, 2].map(n => syntheticBusiness('restaurants', n, 'Synthetic Italian dining.')) },
+    { businesses: [businesses[0]] },
+  ]) {
+    const discoveries = await syntheticDiscovery({ ...inventory, ...overrides, posthogDiscover: async () => [supported] });
+    assert.equal(discoveries.filter(row => row.kind === 'seo').length, 0);
+    assert.equal((await admitTopics({ version: 1, topics: [] }, seo, { ...inventory, ...overrides })).added.length, 0);
+  }
+  console.log('LIVE synthetic analytics -> discovery -> admission: unsupported/unknown/irrelevant/locality-only SEO excluded; grounded existing guide SEO retained unchanged');
+});
+
+test('existing directory SEO is grounded in its own record rather than unrelated catalog facts', async () => {
+  const business = syntheticBusiness('barbers', 1, 'Synthetic beard services.');
+  const candidate = { kind: 'seo', title: business.name, source: 'implicit-discovery', rationale: 'Synthetic landing',
+    growth: { url: `https://libertyvillage.co/directory/${business.slug}` } };
+  const found = await syntheticDiscovery({ businesses: [business], posthogDiscover: async () => [candidate] });
+  const result = await admitTopics({ version: 1, topics: [] }, found, { businesses: [business], now: supplyNow });
+  assert.equal(result.added.length, 1);
+  assert.deepEqual(growthHints(result.added[0]).localEvidence.map(row => row.recordId), [business.slug]);
+});
+
+test('discovery preserves old rows and keys with exactly nine retirements and sixteen new admissions', async () => {
+  const businesses = DIRECTORY_FACETS.slice(0, 16).flatMap(({ label }, n) => [1, 2].map(i => syntheticBusiness('restaurants', n * 2 + i, `Synthetic ${label}.`)));
+  const oldTitle = 'Synthetic occupied directory question';
+  const old = Array.from({ length: 24 }, (_, n) => {
+    const branchPrefix = `blog/legacy-${n}-`;
+    return { key: topicKey('blog', oldTitle, branchPrefix), kind: 'blog', title: oldTitle, source: 'gsc',
+      rationale: 'Synthetic baseline\nGrowth hints: ' + JSON.stringify({ score: n, supply: { origin: 'legacy' }, retained: n }),
+      addedAt: '2026-11-01T00:00:00.000Z', attempts: n, branchPrefix };
+  });
+  const legacySeo = { key: topicKey('seo', 'Legacy ungrounded SEO', 'seo/auto-'), kind: 'seo', title: 'Legacy ungrounded SEO', source: 'implicit-discovery',
+    rationale: 'Preserve old unsupported row', addedAt: '2026-11-01T00:00:00.000Z', attempts: 2, branchPrefix: 'seo/auto-' };
+  const queue = { version: 1, topics: [...old, legacySeo] };
+  const before = structuredClone(queue);
+  const inventory = { businesses, publishedPosts: [{ slug: 'synthetic-occupied', title: oldTitle }], now: supplyNow };
+  const found = await syntheticDiscovery(inventory);
+  const result = await admitTopics(queue, found, inventory);
+  assert.equal(result.retired.length, 9);
+  assert.equal(result.added.length, 16);
+  assert.equal(result.queue.topics.length, before.topics.length + 16);
+  assert.deepEqual(queue, before, 'input snapshot is never mutated');
+  for (const original of before.topics) {
+    const after = result.queue.topics.find(row => row.key === original.key);
+    assert.ok(after, 'every old key remains');
+    const retired = result.retired.find(row => row.key === original.key);
+    if (retired) {
+      assert.equal(validTopicRetirement(original, after, { ...inventory, queue: before.topics }), true);
+      assert.deepEqual(after, withTopicSupplyMetadata(original, { retired: growthHints(after).supply.retired }));
+    } else assert.deepEqual(after, original);
+  }
+  assert.equal((await admitTopics(result.queue, found, inventory)).added.length, 0, 'duplicate discoveries stay refused');
+  const consumed = checkTopicGroundability({ ...found[0], businesses }).fingerprint;
+  const occupied = checkTopicGroundability({ ...found[1], businesses }).fingerprint;
+  const refused = await admitTopics({ version: 1, topics: [] }, found, { ...inventory, consumedFingerprints: [consumed], occupiedFingerprints: [occupied] });
+  assert.equal(refused.added.length, 14);
+  assert.equal(refused.rejected['duplicate intent'], 2);
+  console.log('LIVE synthetic safety: 25 old rows retained, only 9 authorized retirement metadata updates + 16 new rows = 25 mutations; duplicate and consumed/occupied refusals retained');
+});
+
+test('GSC evidence follows the editorial topic while retaining the original demand query', async () => {
+  const businesses = ['restaurants', 'gyms'].flatMap(category => [1, 2].map(n =>
+    syntheticBusiness(category, n, category === 'gyms' ? 'Gym and fitness.' : 'Cheap meals.')));
+  const query = 'cheap gyms liberty village';
+  const found = await syntheticDiscovery({ businesses, gscDiscover: async () => candidatesFromGsc([{ query, impressions: 20 }]) });
+  const result = await admitTopics({ version: 1, topics: [] }, found, { businesses, now: supplyNow });
+  const guide = result.added.find(row => row.source === 'gsc');
+  assert.match(guide.title, /Gym directory guide/);
+  assert.equal(growthHints(guide).targetQuery, query);
+  assert.deepEqual(growthHints(guide).localEvidence.map(row => row.recordId), ['synthetic-gyms-1', 'synthetic-gyms-2']);
+});
+
+test('question words alone cannot qualify businesses as evidence', async () => {
+  const unrelated = [1, 2].map(n => syntheticBusiness('restaurants', n, 'You can get cheap meals here.'));
+  const matching = [1, 2].map(n => syntheticBusiness('spas', n, 'Massage therapy.'));
+  const gscDiscover = async () => candidatesFromGsc([{ query: 'where can I get a massage in liberty village', impressions: 20 }]);
+  const discover = async businesses => (await syntheticDiscovery({ businesses, gscDiscover })).find(row => row.source === 'gsc');
+  assert.equal(Boolean(await discover(unrelated)), false);
+  const supported = await discover([...unrelated, ...matching]);
+  assert.deepEqual(growthHints(supported).localEvidence.map(row => row.recordId), matching.map(row => row.slug));
+});
+
+test('GSC superlatives and generic place descriptions cannot supply haircut evidence', async () => {
+  const businesses = [1, 2].flatMap(n => [
+    syntheticBusiness('restaurants', n, 'A good place for a meal.'),
+    syntheticBusiness('barbers', n, 'Haircuts by appointment.'),
+  ]);
+  for (const query of ['Where can I get a good haircut in Liberty Village?', 'What is the best place for a haircut in Liberty Village?']) {
+    const found = await syntheticDiscovery({ businesses, gscDiscover: async () => candidatesFromGsc([{ query, impressions: 20 }]) });
+    const result = await admitTopics({ version: 1, topics: [] }, found, { businesses, now: supplyNow });
+    assert.deepEqual(growthHints(result.added.find(row => row.source === 'gsc')).localEvidence.map(row => row.recordId),
+      ['synthetic-barbers-1', 'synthetic-barbers-2'], query);
+  }
 });

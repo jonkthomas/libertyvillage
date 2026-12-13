@@ -28,7 +28,9 @@ import {
 } from './recovery.mjs';
 import { writeOutput } from './github.mjs';
 import { KIND_POLICIES } from './constants.mjs';
-import { buildSourcePack, DIRECTORY_FACETS, SEASONAL_PROMPTS, directoryFactText } from './blog-source-pack.mjs';
+import { buildSourcePack, DIRECTORY_FACETS, SEASONAL_PROMPTS } from './blog-source-pack.mjs';
+import { pageFromUrl } from '../content/refresh.mjs';
+import { refreshBindingRecord } from '../lib/refresh-pages.mjs';
 import { GROWTH_HINT, growthHints, topicSupplyMetadata, withTopicSupplyMetadata, isTopicRetirementUpdate } from '../lib/topic-retirement.mjs';
 export { growthHints, topicSupplyMetadata, withTopicSupplyMetadata } from '../lib/topic-retirement.mjs';
 
@@ -560,16 +562,43 @@ export function rankTopicCandidates(candidates, weights = []) {
   }).sort((a, b) => b.growth.score - a.growth.score || String(a.title).localeCompare(String(b.title)));
 }
 
-export function localEvidenceHints(entry, businesses = []) {
-  const title = String(entry.title ?? '').toLowerCase();
-  const terms = title.match(/brunch|coffee|cafe|gym|fitness|restaurant|dining|bakery|bakeries|salon|hair|patio|happy hour/g) ?? [];
-  const records = businesses.filter(liveBusiness).filter((r) => !terms.length || terms.some((term) =>
-    JSON.stringify([r.category, r.subcategory, r.tags, r.description]).toLowerCase().includes(term)))
-    .slice(0, 5);
-  return records.map((record) => ({ recordId: businessId(record), name: record.name, facts: verbatimFacts(record),
-    // Only paths already supported by images.mjs; the submit gate still proves the bytes.
-    ...(typeof record.image === 'string' && /^\/(?:images|media)\//.test(record.image) ? { photo: record.image } : {}),
-  }));
+export function localEvidenceHints(entry, businesses = [], { publishedPosts = [], services = [], guides = [], now = new Date() } = {}) {
+  let sources;
+  if (entry.kind === 'seo') {
+    const hints = { ...growthHints(entry), ...entry.growth };
+    if (typeof hints.url !== 'string' || !hints.url || OUTSIDE_PLACES.test(entry.title)) return [];
+    const page = pageFromUrl(hints.url);
+    if (!page) return [];
+    const records = { posts: publishedPosts, topics: guides, services, businesses }[page.dataset];
+    const target = records?.find(record => record?.slug === page.slug && record.live !== false && record.unpublished !== true && record.draft !== true
+      && (record.liveRev ?? record.live_rev ?? 1) > 0);
+    if (!target) return [];
+    const targetKeys = [target.slug.replace(/-/g, ' '), refreshBindingRecord(target, page.dataset).title].flatMap(existingIntentKeys);
+    if (!existingIntentKeys(entry.title).some(key => targetKeys.includes(key))) return [];
+    if (page.dataset === 'businesses') {
+      const facts = verbatimFacts(target);
+      if (!facts.length) return [];
+      sources = [{ id: target.slug, name: target.name, provenance: { dataset: 'businesses', recordSlug: target.slug, capturedAt: iso(now) },
+        claims: facts.map(({ field, value }) => ({ field, verbatim: value })) }];
+    }
+  }
+  if (!sources) {
+    const built = buildSourcePack({ topic: entry.title, businesses: businesses.filter(liveBusiness), now });
+    if (!built.ok || !built.pack.sources.some(source => source.claims.length)) return [];
+    sources = built.pack.sources;
+  }
+  return evidenceFromSources(sources, businesses);
+}
+
+function evidenceFromSources(sources, businesses) {
+  return sources.slice(0, 5).map(source => {
+    const record = businesses.find(record => record.slug === source.id);
+    return { recordId: source.id, name: source.name, provenance: source.provenance,
+      facts: source.claims.map(({ field, verbatim }) => ({ field, value: verbatim })),
+      // Only paths already supported by images.mjs; the submit gate still proves the bytes.
+      ...(typeof record?.image === 'string' && /^\/(?:images|media)\//.test(record.image) ? { photo: record.image } : {}),
+    };
+  });
 }
 
 export function candidatesFromGsc(current, previous = [], { publishedPosts = [], candidateRows = current } = {}) {
@@ -699,21 +728,22 @@ async function discoverFromSerpApi() {
 export function directoryTopicCandidates({ businesses = [], services = [], now = new Date(), seasonal = false, gscStatus = 'available' } = {}) {
   const year = new Date(now).getUTCFullYear();
   return (seasonal ? SEASONAL_PROMPTS : DIRECTORY_FACETS).flatMap((facet) => {
-    const records = businesses.filter(liveBusiness).filter((record) => facet.pattern.test(directoryFactText(record))
-      && (!facet.category || facet.category.test(record.category ?? '')));
-    if (new Set(records.map(businessId)).size < 2) return [];
+    const title = `${facet.label} in Liberty Village, Toronto`;
+    const built = buildSourcePack({ topic: title, businesses: businesses.filter(liveBusiness), now });
+    if (!built.ok) return [];
+    const records = built.pack.sources.map(source => businesses.find(record => record.slug === source.id));
     const category = services.find((service) => records.some((record) => record.category === service.slug));
     const window = seasonal ? { from: `${year}-${facet.from}`, through: `${year}-${facet.through}` } : null;
     const day = new Date(now).toISOString().slice(0, 10);
     if (window && (day < window.from || day > window.through)) return [];
-    return [{ kind: 'blog', title: `${facet.label} in Liberty Village, Toronto`,
+    return [{ kind: 'blog', title,
       source: gscStatus === 'available' ? seasonal ? 'verified-seasonal-directory' : 'verified-directory' : 'verified-directory-fallback',
       rationale: `Verified directory facts${category ? ` via /best/${category.slug}` : ''}; ${records.length} matching records. GSC ${gscStatus}.`,
       growth: { supply: { origin: seasonal ? 'seasonal-directory' : 'directory-facts', gscStatus, ...(window ? { window } : {}) } } }];
   });
 }
 
-export async function discoverTopics({ now = new Date(), publishedPosts = loadPublishedPosts(), businesses, services = [], weights,
+export async function discoverTopics({ now = new Date(), publishedPosts = loadPublishedPosts(), businesses, services = [], guides = loadPublishedPosts(path.join(path.dirname(queuePath()), 'topics.json')), weights,
   gscDiscover = discoverFromGsc, posthogDiscover = discoverFromPosthog, serpDiscover = discoverFromSerpApi, onSourceStatus = () => {} } = {}) {
   const addedAt = iso(now);
   if (!businesses) {
@@ -741,9 +771,13 @@ export async function discoverTopics({ now = new Date(), publishedPosts = loadPu
   const directory = directoryTopicCandidates({ businesses, services, now, gscStatus });
   const seasonal = directoryTopicCandidates({ businesses, services, now, seasonal: true, gscStatus });
   const [posthog, serp] = await Promise.all([posthogDiscover(), serpDiscover()]);
-  return [gsc, directory, seasonal, posthog, serp].flatMap((group) => rankTopicCandidates(group, weights)).map(({ growth, ...entry }) => ({
-    ...entry, addedAt, rationale: entry.rationale + GROWTH_HINT + JSON.stringify({ ...growth, localEvidence: localEvidenceHints(entry, businesses) }),
-  }));
+  return [gsc, directory, seasonal, posthog, serp].flatMap((group) => rankTopicCandidates(group, weights)).flatMap(({ growth, ...entry }) => {
+    const editorial = normalizeDiscovery(entry);
+    if (!editorial) return [];
+    const localEvidence = localEvidenceHints({ ...editorial, growth }, businesses, { publishedPosts, services, guides, now });
+    if (!localEvidence.length) return [];
+    return [{ ...entry, addedAt, rationale: entry.rationale + GROWTH_HINT + JSON.stringify({ ...growth, localEvidence }) }];
+  });
 }
 
 // Discovery-only near-duplicate key: paraphrased questions such as "Is Liberty
@@ -951,11 +985,21 @@ export async function appendDiscoveredTopics(queue, discoveries, { publishedPost
       reject('duplicate intent');
       continue;
     }
-    const normalized = normalizeDiscovery(discovery);
+    let normalized = normalizeDiscovery(discovery);
     if (!normalized) { reject('invalid discovery'); continue; }
+    let localEvidence;
     if (normalized.kind === 'blog') {
       const checked = evaluateTopicEligibility(normalized, { ...inventory, consumedFingerprints: [...consumedFingerprints, ...occupiedFingerprints] });
       if (!checked.ok) { reject(checked.reason); continue; }
+      // Keep plain legacy rationales intact. Rebind generated hints to the actual admission pack.
+      if (growthHints(normalized).localEvidence) localEvidence = evidenceFromSources(checked.pack.sources, businesses);
+    } else if (normalized.kind === 'seo') {
+      localEvidence = localEvidenceHints(normalized, businesses, inventory);
+      if (!localEvidence.length) { reject('unsupported SEO target or evidence'); continue; }
+    }
+    if (localEvidence) {
+      normalized = { ...normalized, rationale: String(normalized.rationale ?? '').split(GROWTH_HINT)[0] + GROWTH_HINT
+        + JSON.stringify({ ...growthHints(normalized), ...normalized.growth, localEvidence }) };
     }
     const fingerprint = `${normalized?.kind ?? ''}|${intentFingerprint(normalized?.title)}`;
     const near = `${normalized?.kind ?? ''}|${nearDuplicateKey(normalized?.title)}`;
