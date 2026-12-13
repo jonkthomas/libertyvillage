@@ -473,3 +473,39 @@ test('category landing evidence excludes incidental keyword matches outside the 
   assert.deepEqual(growthHints(rows.added[0]).localEvidence.map(row => row.recordId), records.map(b => b.slug));
   assert.equal((await admitTopics({ version: 1, topics: [] }, [landing], { ...inventory, businesses: unrelated })).added.length, 0);
 });
+
+test('specialty refills need two live records with the same service and documented offering', async () => {
+  const gyms = [1, 2].map(n => syntheticBusiness('gyms', n, 'Group fitness classes.'));
+  const unrelated = [1, 2].map(n => syntheticBusiness('restaurants', n, 'Group fitness classes nearby.'));
+  const vague = syntheticBusiness('gyms', 3, 'Personal coaching only.');
+  const inventory = { businesses: [...unrelated, vague, ...gyms], now: supplyNow };
+  const found = await syntheticDiscovery({ ...inventory, blogOnly: true });
+  const row = found.find(entry => entry.title === 'Group fitness classes at gyms in Liberty Village, Toronto');
+  assert.ok(row);
+  const queue = { version: 1, topics: [] };
+  const { added } = await admitTopics(queue, [row], inventory);
+  assert.deepEqual(growthHints(added[0]).localEvidence.map(f => f.recordId), gyms.map(g => g.slug));
+  for (const businesses of [[...unrelated, vague, gyms[0]], [gyms[0], { ...gyms[1], live: false }]]) {
+    assert.equal((await admitTopics(queue, [row], { businesses })).added.length, 0);
+  }
+  const repeat = await admitTopics({ ...queue, topics: added }, [row], inventory);
+  assert.equal(repeat.added.length, 0);
+});
+
+test('coffee and pastry comparisons require both facts, without changing general coffee guides', async () => {
+  const cafes = [1, 2].map(n => syntheticBusiness('coffee-shops', n, 'Pastries with espresso.'));
+  const coffee = syntheticBusiness('coffee-shops', 3, 'Espresso bar.');
+  const bakery = syntheticBusiness('coffee-shops', 4, 'Fresh pastries.');
+  const other = syntheticBusiness('restaurants', 1, 'Espresso and pastries.');
+  const businesses = [...cafes, coffee, bakery, other];
+  const topic = 'Coffee shops serving espresso and pastries';
+  for (const title of [topic, topic + ' in Liberty Village, Toronto']) {
+    const built = buildSourcePack({ businesses, topic: title, now: supplyNow });
+    assert.deepEqual(built.pack.sources.map(s => s.id), cafes.map(c => c.slug));
+    assert.ok(verifySourcePack(built.pack, { businesses, now: supplyNow }).ok);
+    assert.equal(buildSourcePack({ businesses: [cafes[0], coffee, bakery, other], topic: title, now: supplyNow }).ok, false);
+  }
+  const general = buildSourcePack({ businesses, topic: 'Espresso and pastries', now: supplyNow });
+  assert.ok(general.pack.sources.some(s => s.id === coffee.slug));
+  assert.ok(general.pack.sources.some(s => s.id === other.slug));
+});
