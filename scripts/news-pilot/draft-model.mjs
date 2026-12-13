@@ -559,6 +559,7 @@ export function buildDraftPrompt({
  * @param {string} args.system
  * @param {string} args.userText
  * @param {number} [args.maxTokens]
+ * @param {boolean} [args.jsonObject] - Request JSON mode for the OpenRouter news writer.
  * @param {string} [args.reasoningEffort] - OpenRouter reasoning effort when explicitly requested.
  * @param {number} [args.timeoutMs]
  * @param {typeof fetch} [args.fetchFn]
@@ -569,6 +570,7 @@ export async function generateDraftWithModel({
   userText,
   maxTokens = 4500,
   reasoningEffort,
+  jsonObject,
   timeoutMs = 120_000,
   fetchFn = globalThis.fetch,
 }) {
@@ -600,6 +602,7 @@ export async function generateDraftWithModel({
       fetchFn,
       providerId: provider.id,
       reasoningEffort,
+      jsonObject,
     });
   }
   if (provider.api === 'google-generate-content') {
@@ -713,6 +716,7 @@ async function callOpenAiCompletions({
   fetchFn,
   providerId,
   reasoningEffort,
+  jsonObject,
 }) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -729,11 +733,9 @@ async function callOpenAiCompletions({
         max_tokens: maxTokens,
         temperature: 0.2,
         ...(providerId === 'openrouter' && reasoningEffort ? { reasoning: { effort: reasoningEffort } } : {}),
-        // DeepSeek's current flash-backed chat alias intermittently emits
-        // non-JSON tool markers in a plain-text probe. Its JSON-object mode
-        // keeps the independent critic's probe and findings parseable without
-        // changing other OpenAI-compatible providers.
-        ...(providerId === 'deepseek' ? { response_format: { type: 'json_object' } } : {}),
+        // Constrain the writer at generation time. Never rewrite malformed output.
+        ...(providerId === 'deepseek' || (providerId === 'openrouter' && jsonObject)
+          ? { response_format: { type: 'json_object' } } : {}),
         messages: [
           { role: 'system', content: system },
           { role: 'user', content: userText },

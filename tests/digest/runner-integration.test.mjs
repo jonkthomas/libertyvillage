@@ -78,7 +78,8 @@ test('already-met blog no-op stays quiet, technical news failures still alert, r
   assert.equal(r.messages.length,0);
   const failed=options(root,r.webhook,async()=>newsTerminalResult({published:0,status:'no_eligible_candidate',error:'timeout_after_1000ms'}));
   await assert.rejects(main(['news','staging','20261202-technical'],failed),/runner failed/);assert.equal(r.messages.length,1);
-  assert.match(r.messages[0].text,/news-source-failed/);
+  assert.match(r.messages[0].text,/news-model-failed/);
+  assert.equal(runnerAlertPlan({target:'staging',job:'news',slot:'20261202-no-source',terminal:'failure',reason:'no healthy news source'}).cause,'news-source-failed');
   const held=options(root,r.webhook,async()=>({reason:'roundup-hold',week:'2026-11-30',census:{accepted:0}}));
   await main(['weekly-roundup','staging','20261202-hold-one'],held);
   await main(['weekly-roundup','staging','20261202-hold-two'],held);
