@@ -19,6 +19,24 @@ export const DIRECTORY_FACETS = Object.freeze([
   { label: 'Sports physiotherapy', pattern: /\bsports\b/i, titlePattern: /\bsports physiotherapy\b/i, category: /physio/i },
   { label: 'Colour services at hair salons', pattern: /\bcolou?r\b/i, category: /salon/i },
   { label: 'Beard services at barbers', pattern: /\bbeard\b/i, category: /barber/i },
+  // Restrict each specialty to its directory category and the specific proposed
+  // title. A general guide mentioning one of these words keeps its own sources.
+  ...[
+    ['Group fitness classes at gyms', /^gyms$/, /\bgroup fitness\b/i],
+    ['HIIT workouts at gyms', /^gyms$/, /\bHIIT\b/i],
+    ['Private offices in coworking spaces', /^coworking-spaces$/, /\bprivate[ -]offices?\b/i],
+    ['Neapolitan pizza', /^pizza$/, /\bNeapolitan\b/i],
+    ['Manicures at nail salons', /^nail-salons$/, /\bmanicures?\b/i],
+    ['Live music at bars', /^bars$/, /\blive[ -]music\b/i],
+    ['Restaurants serving cocktails', /^restaurants$/, /\bcocktails?\b/i],
+    ['Cosmetic dentistry services', /^dentists$/, /\bcosmetic[ -]dentistry\b/i],
+    ['Contact lenses at optometrists', /^optometrists$/, /\bcontact[ -]lenses\b/i],
+    ['Registered massage at spas', /^spas$/, /\bregistered massage\b/i],
+    ['Acupuncture at physiotherapy clinics', /^physiotherapy$/, /\bacupuncture\b/i],
+    ['Low-impact workouts at fitness studios', /^pilates$/, /\blow[ -]impact\b/i],
+    ['Coffee shops serving espresso and pastries', /^coffee-shops$/, /^(?=[\s\S]*\bespresso\b)(?=[\s\S]*\bpastries\b)/i],
+  ].map(([label, category, pattern]) => ({ label, category, pattern,
+    titlePattern: new RegExp('^' + label + '(?: in Liberty Village(?:, Toronto)?)?$', 'i') })),
 ]);
 export const SEASONAL_PROMPTS = Object.freeze([
   { label: 'Patio dining', pattern: /\bpatios?\b/i, from: '04-01', through: '09-30' },
