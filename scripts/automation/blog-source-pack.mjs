@@ -83,7 +83,8 @@ export function buildSourcePack({ topic, businesses, posts = [], services = [], 
   const premises = operationalPremisesIn(topic);
   const facets = directoryTopicPremises(topic);
   const parking = parkingPremiseIn(topic);
-  const words = tokens(topic);
+  // Question phrasing is not evidence that a business serves the requested need.
+  const words = tokens(String(topic).replace(/\b(?:what|where|when|why|how|which|who|are|can|could|would|should|get|find|does)\b/gi, ' '));
   const selectedSlugs = new Set();
   const candidates = businesses.filter((record) => record && typeof record.slug === 'string' && typeof record.name === 'string')
     .filter((record) => record.live !== false && record.unpublished !== true && (record.liveRev ?? record.live_rev ?? 1) > 0)
