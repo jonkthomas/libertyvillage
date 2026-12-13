@@ -2170,7 +2170,7 @@ async function cadenceDeps(job, target, slot, log, notifications = null) {
     ...(onFallbackJudge ? { onFallbackJudge } : {}),
     replenish: (week, censusInput) => runInventoryRefill({ root: stateRoot, target, week, input: topicSupplyInputIdentity(censusInput),
       lookup: (refillSlot) => lookup('topic-discovery', target, refillSlot, log, notifications),
-      discover: () => source('scripts/automation/topic-queue.mjs', ['discover'], 'topic-discovery', log),
+      discover: () => source('scripts/automation/topic-queue.mjs', ['discover', '--kind', 'blog'], 'topic-discovery', log),
       submit: (refillSlot) => submitAndGate('topic-discovery', target, refillSlot, log, [], null, notifications),
     }),
     discoverEvidence: (evidence, category, allowSource) => discoverEvidence(evidence, category, target, log, allowSource, notifications),
