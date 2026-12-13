@@ -178,11 +178,14 @@ test('F2 submit refuses a valid pack next to an unrelated draft', { skip }, asyn
 test('F2 gate re-binds every round to the stored pack: a draft outside its pack is rejected at g1', { skip }, async () => {
   const { db, close } = await seededDb();
   try {
-    const pack = await livePack(db, 'Brunch Spots');
+    // NODO supports dinner. It no longer qualifies merely by matching "spots".
+    const pack = await livePack(db, 'Dinner Spots');
+    assert.ok(pack.sources.some(source => source.id === 'nodo-liberty-village'));
     const submitted = await submitBlog(db, { key: 'rebind', suffix: 'nnnn', sourcePack: packFile(pack), pack });
     const id = submitted.result.submissionId;
-    // The stored pack now grounds a different, narrower topic than the draft.
+    // The replacement pack must actually exclude a business the draft names.
     const other = await livePack(db, 'Food and Drink');
+    assert.ok(!other.sources.some(source => source.id === 'nodo-liberty-village'));
     await db.query("update content.submissions set context = jsonb_set(context::jsonb, '{sourcePack,pack}', $2::jsonb)::json where id=$1", [id, JSON.stringify(other)]);
     let reviews = 0;
     await gateContent(db, { submission: id, actor: 'uat:pack' }, { env: { SLACK_WEBHOOK_URL: 'http://127.0.0.1:9/slack' }, checkout: fs.mkdtempSync(path.join(os.tmpdir(), 'lv-pack-checkout-')),
