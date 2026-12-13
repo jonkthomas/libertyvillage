@@ -1155,29 +1155,19 @@ export function normalizeModelDraftPayload(value) {
   if (!value || typeof value !== 'object') {
     return { ok: false, error: 'payload_not_object' };
   }
-  const post = value.post || value.frontmatter || value.article || null;
-  if (!post || typeof post !== 'object') {
-    if (value.slug && value.content) {
-      return {
-        ok: true,
-        post: value,
-        newsArticleStructuredData:
-          value.newsArticleStructuredData || value.structuredData || null,
-        citations: value.citations || [],
-        ungroundedRiskNotes: value.ungroundedRiskNotes || [],
-      };
-    }
+  const nested = value.post || value.frontmatter || value.article;
+  const draft = nested && typeof nested === 'object' ? nested : value;
+  if (draft === value && !(value.slug && value.content)) {
     return { ok: false, error: 'missing_post_object' };
   }
+  // A flat draft (or a nested draft with misplaced review fields) must
+  // produce the same public record as the documented envelope.
+  const { newsArticleStructuredData, structuredData, citations, ungroundedRiskNotes, ...post } = draft;
   return {
     ok: true,
     post,
-    newsArticleStructuredData:
-      value.newsArticleStructuredData ||
-      value.structuredData ||
-      post.newsArticleStructuredData ||
-      null,
-    citations: value.citations || [],
-    ungroundedRiskNotes: value.ungroundedRiskNotes || [],
+    newsArticleStructuredData: value.newsArticleStructuredData || value.structuredData || newsArticleStructuredData || structuredData || null,
+    citations: value.citations || citations || [],
+    ungroundedRiskNotes: value.ungroundedRiskNotes || ungroundedRiskNotes || [],
   };
 }

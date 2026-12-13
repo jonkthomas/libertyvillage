@@ -9,7 +9,7 @@ const causes = new Map([
   ['roundup-hold', 'roundup-held'],
   ['weekly content missed', 'blog-deficit'], ['cli-db-connect-timeout', 'cli-db-connect-timeout'],
   ['gate-model-unavailable', 'gate-model-unavailable'], ['cli-network', 'cli-network'],
-  ['news model technical failure', 'news-source-failed'],
+  ['news model technical failure', 'news-model-failed'],
   ...['cli-server','cli-target','cli-permission','cli-schema','cli-database','cli-database-target',
     'cli-conflict','cli-validation','cli-claim','cli-state'].map(code=>[code,code]),
 ]);

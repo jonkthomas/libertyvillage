@@ -242,6 +242,7 @@ export function command(binary, args, { cwd, env, allowExit = [], onFailure } = 
   if (cliFailure) onFailure?.(cliFailure); // Includes allowed nonzero exits and caught refill errors.
   if (result.error || (result.status !== 0 && !allowExit.includes(result.status))) {
     const failure = new Error(`${path.basename(binary)} ${args[0] ?? ''} exit ${result.status ?? 'signal'}`);
+    failure.exit = result.status;
     failure.cliFailure = cliFailure;
     failure.code = result.error?.code;
     throw failure;
@@ -521,7 +522,12 @@ export function runNewsPublish({ discovery, publish, discovered, dryRun = false,
     // Preserve that decision, then retain the original failing command outcome.
     try {
       const result = readJson(path.join(publish, 'result.json'));
-      logLine(log, 'news-decision', summarizeNewsDecision(result, discovered));
+      const decision = summarizeNewsDecision(result, discovered);
+      if (decision.errorCode && result.published === 0 && result.exitCode === error.exit &&
+          ((error.exit === 3 && result.status === 'error') || (error.exit === 4 && result.status === 'validation_failed'))) {
+        error.newsModelFailure = true;
+      }
+      logLine(log, 'news-decision', decision);
     } catch { /* Missing/malformed artifact or failed logging must not mask the source failure. */ }
     throw error;
   }
@@ -529,7 +535,7 @@ export function runNewsPublish({ discovery, publish, discovered, dryRun = false,
 
 export function newsTerminalResult(published, discovered = null) {
   const decision = summarizeNewsDecision(published, discovered);
-  if (decision.errorCode) throw new Error('news model technical failure');
+  if (decision.errorCode) throw new Error(published.exitCode === 5 ? 'news write failed' : 'news model technical failure');
   return {noChanges:decision.published !== 1, reason:decision.status === 'no_eligible_candidate' ? 'news-no-eligible-candidate' : 'news-no-post'};
 }
 
@@ -2403,6 +2409,7 @@ export const SAFE_FAILURES = Object.freeze(new Set([
   'news model technical failure',
 ]));
 export function failureReason(error) {
+  if (error?.newsModelFailure) return 'news model technical failure';
   return error?.cliFailure?.reason ?? (error instanceof SyntaxError ? 'invalid-json' : SAFE_FAILURES.has(error?.message) ? error.message : 'operational-error');
 }
 
