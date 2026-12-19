@@ -29,6 +29,7 @@ import {
 } from './sources.mjs';
 import { createIgProvider, filterOwnedPosts, IG_LIMITS } from './ig-provider.mjs';
 import { isoWeekOf } from './roundup.mjs';
+import { roundupPaidProviderReason } from '../content/roundup-mode.mjs';
 import { jaccard, normalizeTitleTokens } from './dedupe.mjs';
 
 export const COLLECT_LIMITS = Object.freeze({
@@ -335,6 +336,8 @@ export async function collectRoundup({
     census.instagram = { status: 'ok', provider: 'apify', handles: handles.length, newerThan, rows: 0, owned: 0, signals: 0, dropped: {}, unavailableHandles: [] };
     if (!igProvider && !token) {
       census.instagram = { status: 'unavailable', reason: 'missing-token', handles: handles.length };
+    } else if (!igProvider && roundupPaidProviderReason('apify')) {
+      census.instagram = { status: 'unavailable', reason: roundupPaidProviderReason('apify'), handles: handles.length };
     } else {
       try {
         const provider = igProvider || createIgProvider({ provider: 'apify', token });
@@ -375,7 +378,9 @@ export async function collectRoundup({
   const serperSource = sources.find((s) => s.identityKind === 'news-discovery' && s.enabled !== false);
   if (serperSource) {
     const key = env?.SERPER_API_KEY || '';
-    if (!key) {
+    if (!fetcher && roundupPaidProviderReason('serper')) {
+      census.serper = { ...census.serper, status: 'unavailable', reason: roundupPaidProviderReason('serper') };
+    } else if (!key) {
       census.serper = { ...census.serper, status: 'unavailable', reason: 'missing-key' };
     } else {
       census.serper.status = 'ok';

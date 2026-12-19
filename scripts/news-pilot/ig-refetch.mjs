@@ -18,6 +18,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createIgProvider, IgProviderError } from './ig-provider.mjs';
+import { assertRoundupPaidProvider } from '../content/roundup-mode.mjs';
 
 const MAX_PACK_BYTES = 25 * 1024 * 1024;
 
@@ -54,6 +55,7 @@ export async function runIgRefetch(args, { env = process.env, igProvider, clock 
   if (stat.size > MAX_PACK_BYTES) throw new Error('pack too large');
   const pack = JSON.parse(fs.readFileSync(args.pack, 'utf8'));
   const shortcodes = packInstagramShortcodes(pack);
+  if (shortcodes.length && !igProvider && env.APIFY_API_TOKEN) assertRoundupPaidProvider('apify');
   const provider = igProvider || createIgProvider({ provider: args.provider || 'apify', token: env.APIFY_API_TOKEN || '' });
   const fetched = shortcodes.length ? await provider.getPosts(shortcodes) : [];
   const fetchedAt = new Date(clock()).toISOString();

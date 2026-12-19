@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly evidence-qualified roundup UTC schedule (activation requires operator approval)
+
+[Timer]
+OnCalendar=Wed,Fri,Sun *-*-* 16:00:00 UTC
+Persistent=true
+Unit=lv-runner@weekly-roundup:production:scheduled.service
+
+[Install]
+WantedBy=timers.target
